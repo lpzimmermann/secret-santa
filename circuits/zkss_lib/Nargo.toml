@@ -1,0 +1,6 @@
+[package]
+name = "zkss_lib"
+type = "lib"
+authors = [""]
+
+[dependencies]

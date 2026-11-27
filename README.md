@@ -1,0 +1,114 @@
+# ZK Wichteln 🎁
+
+Web-App für anonymes Wichteln (Secret Santa) mit Zero-Knowledge-Beweisen – eine Umsetzung von
+[„ZK Secret Santa“ (Chystiakov & Riabov, arXiv:2501.06515)](https://arxiv.org/abs/2501.06515).
+
+- Niemand kann sich selbst ziehen oder doppelt mitmachen – das erzwingen ZK-Beweise, nicht der Server.
+- Weder der Server noch die anderen Teilnehmenden erfahren, wer wen beschenkt.
+- Die Lieferadresse wird für den jeweiligen Wichtel verschlüsselt (RSA-OAEP-2048 + AES-256-GCM).
+- Beweise werden im Browser erzeugt (Noir + Barretenberg/UltraHonk, ~1–2 s) und auf dem Server verifiziert.
+
+## Schnellstart
+
+```bash
+npm ci
+npm run build
+npm start             # http://localhost:3000
+```
+
+Entwicklung mit Hot Reload: `npm run dev` (Vite auf :5173, API auf :3000).
+
+### Docker
+
+```bash
+docker build -t zk-wichteln .
+docker run -p 3000:3000 -v zk-wichteln-data:/data zk-wichteln
+```
+
+Die App muss hinter **HTTPS** laufen (WebCrypto ist nur in sicheren Kontexten verfügbar; `localhost` geht auch ohne).
+
+### Konfiguration
+
+| Variable   | Standard                   | Bedeutung                                 |
+| ---------- | -------------------------- | ----------------------------------------- |
+| `PORT`     | `3000`                     | HTTP-Port                                 |
+| `HOST`     | `0.0.0.0`                  | Bind-Adresse                              |
+| `DB_PATH`  | `data/secret-santa.db`     | SQLite-Datei (Docker: `/data/...`)        |
+| `CRS_DIR`  | `./crs`                    | Verzeichnis mit den Beweis-Parametern     |
+| `STATIC_DIR` | `dist/web`               | Gebautes Frontend                         |
+
+Voraussetzung: Node.js ≥ 22.13 (nutzt das eingebaute `node:sqlite`). Zur Laufzeit wird **kein** externer Dienst
+benötigt – auch nicht Aztecs CRS-CDN (siehe unten).
+
+## Ablauf
+
+| Schritt | Paper | In der App |
+| --- | --- | --- |
+| 1 Setup | Lead registriert Adressen im Teilnehmer-Merkle-Tree | Organisator legt Runde an und verschickt persönliche Einladungslinks. Jedes Gerät erzeugt ein Geheimnis `sk` und registriert nur `id = H(1, sk)`. Beim Start wird der Merkle-Root eingefroren. |
+| 2 Sender | Anonym Zufall `r` + Nullifier einreichen (über Relayer), Beweis π<sub>e</sub> | Browser erzeugt RSA-Schlüssel, `r = sha256(PublicKey)`, und beweist: „Ich bin im Tree, mein Nullifier ist `H(2, sk, eventId)`“ – ohne Identität. Der Endpunkt ist unauthentifiziert und protokolliert nichts (Relayer-Rolle). |
+| 3 Empfänger | Empfänger wählt Sender-Slot und beweist `null_r ≠ null_s`, π<sub>c</sub> | Browser zieht zufällig ein fremdes Los, verschlüsselt Adresse/Wünsche mit dessen RSA-Key und beweist privat, dass es nicht das eigene ist. Kollisionen → automatisch neu ziehen. |
+| – | – | Sender findet sein Los über den eigenen Nullifier und entschlüsselt die Adresse. |
+
+### Abweichungen vom Paper (bewusst)
+
+- **Kein Ethereum.** Der Server übernimmt die Rolle von Smart Contract und Relayer: er speichert den Zustand,
+  verifiziert jeden Beweis selbst (mit selbst berechneten Public Inputs) und erzwingt Nullifier-/Einmaligkeitsregeln.
+- **EdDSA-Variante aus Abschnitt 3.1:** Statt ECDSA-Signatur + Signatur-Commitment nutzt die App ein Geheimnis `sk`
+  mit deterministischem Nullifier `H(2, sk, eventId)`. Das entspricht einer deterministischen Signatur über
+  `(address ‖ eventId)`, daher entfällt Schritt „Signature commitment“.
+  `ecrecover(sig, …) = address` wird zu „kenne `sk` mit `H(1, sk) = id`“.
+- **Patt am Ende:** Ist für die letzte Person nur noch ihr eigenes Los übrig (das Paper behandelt den Fall nicht),
+  beweist sie das per ZK (`mode = 1`, Gleichheit statt Ungleichheit) und die Runde startet neu mit neuer `eventId`.
+  Nur der Besitzer dieses letzten Loses kann den Neustart auslösen; die neue Runde ist unverknüpfbar mit der alten
+  (neue Nullifier, neue RSA-Schlüssel).
+- **Payload-Bindung:** Der Hash der verschlüsselten Adresse ist Public Input des Empfänger-Beweises.
+
+### Vertrauensmodell & Grenzen
+
+- Der Server kann keine Beweise im Namen anderer erzeugen und erfährt aus dem Protokoll nicht, wer welches Los
+  eingeworfen hat. Clients bauen Merkle-Tree und `eventId` selbst nach und brechen bei Abweichung ab.
+- Er ist aber kein vollständig vertrauensloser Smart Contract: Ein bösartiger Betreiber kennt die Einladungslinks
+  (könnte also eine Einladung vor der eigentlichen Person einlösen – das fiele beim Beitreten auf), könnte
+  verschiedenen Personen unterschiedliche Zustände zeigen oder das Spiel blockieren. Wer das ausschließen will,
+  braucht die On-Chain-Variante aus dem Paper.
+- Der Server sieht **IP-Adressen**. Wer Anonymität auch gegenüber dem Betreiber will, sendet Schritt 2 über
+  Tor/VPN/anderes Netz (wie im Paper: die Anonymität gegenüber dem Relayer liegt außerhalb des Protokolls).
+  Request-Logging ist deaktiviert.
+- Geheimnisse liegen im `localStorage` des Browsers. Wer das Gerät wechselt, braucht den Wiederherstellungscode.
+- Annahme 1 des Papers gilt weiter: Sender dürfen ihr Los nicht selbst verraten.
+
+## Projektstruktur
+
+```
+circuits/
+  zkss_lib/   Gemeinsame Noir-Primitive (Poseidon2-Sponge = bb.js poseidon2Hash, Merkle, Nullifier)
+  sender/     Algorithmus 3 – Gift sender determination
+  receiver/   Algorithmus 4 – Gift receiver disclosure (+ Patt-Modus)
+crs/          BN254-CRS (2^15 Punkte aus der Aztec-Ignition-Zeremonie, öffentlich)
+src/shared/   Protokoll-Code für Browser *und* Server (Hashes, Tree, Client-Schritte, API-Typen)
+src/server/   Fastify-API + SQLite (Contract- & Relayer-Rolle), Proof-Verifikation
+src/web/      React-Frontend
+test/         Protokoll-E2E-Tests (echte Beweise) + Browser-E2E-Skript
+```
+
+## Circuits ändern
+
+```bash
+npm run build:circuits   # kompiliert mit noir_wasm, schreibt ACIR + Verification Key nach src/shared/circuits/
+npm test
+```
+
+Versionen sind exakt gepinnt (`@noir-lang/*@1.0.0`, `@aztec/bb.js@5.3.0`) – Compiler, Prover und Verifier müssen
+zusammenpassen. Die Circuit-Unit-Tests (`#[test]`) laufen mit `nargo test` in `circuits/sender` bzw. `circuits/receiver`.
+
+Die CRS-Dateien in `crs/` lassen sich mit `node scripts/fetch-crs.mjs` neu erzeugen. Barretenberg lädt
+standardmäßig 2^19 Punkte (~16 MB) von Aztecs CDN; die Circuits hier sind klein, deshalb liefert der Server
+selbst 2 MB aus – schneller und ohne Fremdabhängigkeit.
+
+## Tests
+
+```bash
+npm test                                   # Protokoll: komplettes Spiel, Patt-Neustart, Angriffe
+npm run build && npm start &
+node test/e2e-browser.cjs /tmp/shots       # 4 Browser spielen eine Runde (Playwright + Chromium nötig)
+```

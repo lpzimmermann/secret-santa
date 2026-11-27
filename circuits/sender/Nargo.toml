@@ -1,0 +1,7 @@
+[package]
+name = "sender"
+type = "bin"
+authors = [""]
+
+[dependencies]
+zkss_lib = { path = "../zkss_lib" }
