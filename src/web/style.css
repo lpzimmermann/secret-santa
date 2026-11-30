@@ -102,6 +102,12 @@ h3 {
   color: var(--muted);
 }
 
+.warn,
+.form label small.warn {
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .small {
   font-size: 0.88rem;
 }

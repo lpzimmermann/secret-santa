@@ -9,16 +9,23 @@ import type {
   DeadlockRequest,
   GameState,
   JoinRequest,
+  JoinResponse,
   ReceiverRequest,
   SenderRequest,
+  ShareRequest,
 } from '../shared/api.js';
 import {
   DEADLOCK_PAYLOAD_HASH,
+  MAX_EXCLUSIONS,
   MAX_PARTICIPANTS,
   MIN_PARTICIPANTS,
+  assignmentExists,
   base64ToBytes,
   buildTree,
+  estimateSuccessRate,
   eventIdOf,
+  excludedFor,
+  type ExclusionPair,
   fromHex,
   isFieldHex,
   randomField,
@@ -73,6 +80,34 @@ function int(v: unknown, name: string): number {
   return v;
 }
 
+function base64(v: unknown, name: string, max: number): string {
+  const s = str(v, name, max);
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(s)) fail(400, `${name} ungültig`, 'invalid');
+  return s;
+}
+
+/** Turns groups of names ("Anna, Ben") into symmetric index pairs and validates them. */
+function parseExclusions(groups: unknown, names: string[]): ExclusionPair[] {
+  if (groups === undefined) return [];
+  if (!Array.isArray(groups) || groups.length > 200) return fail(400, 'Ausschlüsse ungültig', 'invalid');
+  const index = new Map(names.map((n, i) => [n.toLowerCase(), i]));
+  const pairs = new Map<string, ExclusionPair>();
+  for (const group of groups) {
+    if (!Array.isArray(group)) fail(400, 'Ausschlüsse ungültig', 'invalid');
+    const members = [...new Set((group as unknown[]).map((n) => {
+      const name = str(n, 'Ausschluss', 60);
+      return index.get(name.toLowerCase()) ?? fail(400, `Ausschluss: „${name}“ ist nicht in der Teilnehmerliste`, 'invalid');
+    }))];
+    if (members.length < 2) fail(400, 'Ein Ausschluss braucht mindestens zwei Personen', 'invalid');
+    for (const a of members) for (const b of members) if (a < b) pairs.set(`${a}:${b}`, [a, b]);
+  }
+  const result = [...pairs.values()];
+  names.forEach((n, i) => {
+    if (excludedFor(result, i).length > MAX_EXCLUSIONS) fail(400, `${n} hat mehr als ${MAX_EXCLUSIONS} Ausschlüsse`, 'invalid');
+  });
+  return result;
+}
+
 export interface AppOptions {
   db: Db;
   staticDir?: string;
@@ -99,6 +134,12 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
 
   const loadGame = (id: string): GameRow => db.game(id) ?? fail(404, 'Spiel nicht gefunden');
 
+  /** Identity commitments excluded for a receiver, as public inputs of the receiver circuit. */
+  function excludedIdentities(gameId: string, idx: number): bigint[] {
+    const participants = db.participants(gameId);
+    return excludedFor(db.exclusions(gameId), idx).map((j) => fromHex(participants.find((p) => p.idx === j)!.identity!));
+  }
+
   async function publicState(game: GameRow): Promise<GameState> {
     const participants = db.participants(game.id);
     const slots = game.phase === 'registration' ? [] : db.slots(game.id, game.round);
@@ -114,11 +155,14 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
       eventId: toHex(await eventIdOf(hasher, fromHex(game.salt), game.round)),
       root: game.root,
       restarts: game.restarts,
+      exclusions: db.exclusions(game.id),
+      keyShares: db.shares(game.id),
       participants: participants.map((p) => ({
         idx: p.idx,
         name: p.name,
         identity: p.identity,
         hasSanta: withSanta.has(p.idx),
+        exchangeKey: p.exchange_key,
       })),
       slots: slots.map((s) => ({
         nullifier: s.nullifier,
@@ -147,6 +191,11 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
     if (names.length < MIN_PARTICIPANTS) fail(400, `Mindestens ${MIN_PARTICIPANTS} Teilnehmer nötig`, 'invalid');
     if (names.length > MAX_PARTICIPANTS) fail(400, `Höchstens ${MAX_PARTICIPANTS} Teilnehmer möglich`, 'invalid');
     if (new Set(names.map((n) => n.toLowerCase())).size !== names.length) fail(400, 'Namen müssen eindeutig sein', 'invalid');
+    const pairs = parseExclusions(body.exclusions, names);
+    if (!assignmentExists(names.length, pairs)) {
+      fail(400, 'Mit diesen Ausschlüssen gibt es keine gültige Verteilung – bitte weniger Ausschlüsse oder mehr Personen', 'invalid');
+    }
+    const successRate = estimateSuccessRate(names.length, pairs);
 
     const id = randomBytes(9).toString('base64url');
     const adminToken = token();
@@ -164,8 +213,9 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
       for (const inv of invites) {
         db.insertParticipant({ game_id: id, idx: inv.idx, name: inv.name, invite_hash: sha256(inv.token), invite_token: inv.token });
       }
+      for (const [a, b] of pairs) db.insertExclusion(id, a, b);
     });
-    return { id, adminToken, invites };
+    return { id, adminToken, invites, successRate };
   });
 
   app.get<{ Params: { id: string } }>('/api/games/:id', async (req) => publicState(loadGame(req.params.id)));
@@ -184,16 +234,39 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
   });
 
   // Registration: each participant publishes their identity commitment via a personal invite.
-  app.post<{ Params: { id: string }; Body: JoinRequest }>('/api/games/:id/join', async (req) => {
+  app.post<{ Params: { id: string }; Body: JoinRequest }>('/api/games/:id/join', async (req): Promise<JoinResponse> => {
     const game = loadGame(req.params.id);
     if (game.phase !== 'registration') fail(409, 'Die Anmeldung ist bereits geschlossen', 'phase');
     const inviteToken = str(req.body?.inviteToken, 'Einladung', 100);
     const identity = field(req.body?.identity, 'identity');
+    const exchangeKey = base64(req.body?.exchangeKey, 'exchangeKey', 1000);
     const p = db.participantByInvite(game.id, sha256(inviteToken)) ?? fail(403, 'Ungültige Einladung');
     if (p.identity !== null) fail(409, 'Diese Einladung wurde bereits verwendet', 'invalid');
     if (db.participants(game.id).some((x) => x.identity === identity)) fail(409, 'Identität bereits registriert', 'invalid');
-    if (!db.setIdentity(game.id, p.idx, identity)) fail(409, 'Diese Einladung wurde bereits verwendet', 'invalid');
-    return { idx: p.idx, name: p.name };
+    const participantToken = token();
+    if (!db.setIdentity(game.id, p.idx, identity, exchangeKey, sha256(participantToken))) {
+      fail(409, 'Diese Einladung wurde bereits verwendet', 'invalid');
+    }
+    return { idx: p.idx, name: p.name, participantToken };
+  });
+
+  // Partner-key exchange: a participant leaves their partner key k, encrypted to an excluded
+  // partner's exchange key. The server cannot read it; the recipient checks H(1, k) == identity.
+  app.post<{ Params: { id: string }; Body: ShareRequest }>('/api/games/:id/shares', async (req) => {
+    const game = loadGame(req.params.id);
+    const b = req.body ?? ({} as ShareRequest);
+    const from = int(b.from, 'from');
+    const to = int(b.to, 'to');
+    const ciphertext = base64(b.ciphertext, 'ciphertext', 1000);
+    const authToken = str(b.participantToken, 'participantToken', 100);
+    if (game.phase === 'done') fail(409, 'Spiel ist beendet', 'phase');
+    const participants = db.participants(game.id);
+    const sender = participants.find((p) => p.idx === from) ?? fail(400, 'Unbekannter Teilnehmer');
+    if (!sender.auth_hash || !safeEqual(sha256(authToken), sender.auth_hash)) fail(403, 'Nicht berechtigt');
+    if (!excludedFor(db.exclusions(game.id), from).includes(to)) fail(400, 'Kein Ausschluss zwischen diesen Personen', 'invalid');
+    if (!participants.find((p) => p.idx === to)?.identity) fail(409, 'Partner ist noch nicht beigetreten', 'phase');
+    db.upsertShare(game.id, from, to, ciphertext);
+    return { ok: true };
   });
 
   // Lead closes the registration: the participants Merkle root gets frozen.
@@ -280,6 +353,7 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
         senderNullifier: fromHex(nullifier),
         payloadHash: await sha256ToField(payload),
         mode: 0,
+        excludedIds: excludedIdentities(game.id, receiverIdx),
       }),
     );
     if (!ok) fail(400, 'Ungültiger Beweis', 'invalid');
@@ -297,35 +371,42 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
     return { ok: true };
   });
 
-  // End-game deadlock: the last receiver is left with only their own slot. They prove
-  // ownership of that slot (mode = 1) and the game restarts with a fresh round.
+  // End-game deadlock: every remaining slot is forbidden for this receiver (their own or an
+  // excluded partner's). They prove that for each open slot (mode = 1) and the round restarts.
   app.post<{ Params: { id: string }; Body: DeadlockRequest }>('/api/games/:id/deadlock', async (req) => {
     const game = loadGame(req.params.id);
     const b = req.body ?? ({} as DeadlockRequest);
     const round = int(b.round, 'round');
     const receiverIdx = int(b.receiverIdx, 'receiverIdx');
-    const nullifier = field(b.nullifier, 'nullifier');
-    const proof = str(b.proof, 'proof', 100_000);
+    if (!Array.isArray(b.proofs) || b.proofs.length === 0 || b.proofs.length > MAX_EXCLUSIONS + 1) {
+      fail(400, 'proofs ungültig', 'invalid');
+    }
+    const proofs = b.proofs.map((p) => ({ nullifier: field(p?.nullifier, 'nullifier'), proof: str(p?.proof, 'proof', 100_000) }));
     if (game.phase !== 'receiving') fail(409, 'Gerade wird nicht gezogen', 'phase');
     if (round !== game.round) fail(409, 'Veraltete Runde', 'round');
     const receiver = db.participants(game.id).find((p) => p.idx === receiverIdx) ?? fail(400, 'Unbekannter Teilnehmer');
     if (db.receiverHasSlot(game.id, round, receiverIdx)) fail(409, 'Du hast bereits gezogen', 'invalid');
-    const open = db.slots(game.id, round).filter((s) => s.receiver_idx === null);
-    if (open.length !== 1 || open[0].nullifier !== nullifier) fail(409, 'Kein Patt: es sind noch andere Lose frei', 'invalid');
+    const open = db.slots(game.id, round).filter((s) => s.receiver_idx === null).map((s) => s.nullifier).sort();
+    const claimed = [...new Set(proofs.map((p) => p.nullifier))].sort();
+    if (open.join() !== claimed.join()) fail(409, 'Kein Patt: es sind noch andere Lose frei', 'invalid');
 
     const eventId = await eventIdOf(hasher, fromHex(game.salt), round);
-    const ok = await verify(
-      'receiver',
-      proof,
-      receiverPublicInputs({
-        receiverId: fromHex(receiver.identity!),
-        eventId,
-        senderNullifier: fromHex(nullifier),
-        payloadHash: DEADLOCK_PAYLOAD_HASH,
-        mode: 1,
-      }),
-    );
-    if (!ok) fail(400, 'Ungültiger Beweis', 'invalid');
+    const excludedIds = excludedIdentities(game.id, receiverIdx);
+    for (const p of proofs) {
+      const ok = await verify(
+        'receiver',
+        p.proof,
+        receiverPublicInputs({
+          receiverId: fromHex(receiver.identity!),
+          eventId,
+          senderNullifier: fromHex(p.nullifier),
+          payloadHash: DEADLOCK_PAYLOAD_HASH,
+          mode: 1,
+          excludedIds,
+        }),
+      );
+      if (!ok) fail(400, 'Ungültiger Beweis', 'invalid');
+    }
     if (!db.nextRound(game.id, round)) fail(409, 'Veraltete Runde', 'round');
     return publicState(loadGame(game.id));
   });

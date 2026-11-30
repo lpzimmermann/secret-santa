@@ -8,5 +8,5 @@ export default defineConfig({
   optimizeDeps: {
     exclude: ['@aztec/bb.js', '@noir-lang/noir_js', '@noir-lang/acvm_js', '@noir-lang/noirc_abi'],
   },
-  server: { proxy: { '/api': 'http://localhost:3000' } },
+  server: { proxy: { '/api': 'http://localhost:3000', '/crs': 'http://localhost:3000' } },
 });

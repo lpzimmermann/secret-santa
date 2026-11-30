@@ -22,6 +22,8 @@ export interface ParticipantRow {
   invite_hash: string;
   invite_token: string;
   identity: string | null;
+  exchange_key: string | null;
+  auth_hash: string | null;
 }
 
 export interface SlotRow {
@@ -62,6 +64,19 @@ export function openDb(path: string) {
       PRIMARY KEY (game_id, idx),
       UNIQUE (game_id, identity)
     );
+    CREATE TABLE IF NOT EXISTS exclusions (
+      game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+      a INTEGER NOT NULL,
+      b INTEGER NOT NULL,
+      PRIMARY KEY (game_id, a, b)
+    );
+    CREATE TABLE IF NOT EXISTS key_shares (
+      game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+      from_idx INTEGER NOT NULL,
+      to_idx INTEGER NOT NULL,
+      ciphertext TEXT NOT NULL,
+      PRIMARY KEY (game_id, from_idx, to_idx)
+    );
     CREATE TABLE IF NOT EXISTS slots (
       game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
       round INTEGER NOT NULL,
@@ -76,6 +91,11 @@ export function openDb(path: string) {
     );
   `);
 
+  // Migrations for databases created before exclusions existed.
+  const cols = new Set((db.prepare(`PRAGMA table_info(participants)`).all() as { name: string }[]).map((c) => c.name));
+  if (!cols.has('exchange_key')) db.exec(`ALTER TABLE participants ADD COLUMN exchange_key TEXT`);
+  if (!cols.has('auth_hash')) db.exec(`ALTER TABLE participants ADD COLUMN auth_hash TEXT`);
+
   const q = {
     insertGame: db.prepare(
       `INSERT INTO games (id, name, budget, note, admin_hash, salt, phase, round, created_at)
@@ -87,7 +107,17 @@ export function openDb(path: string) {
     game: db.prepare(`SELECT * FROM games WHERE id = ?`),
     participants: db.prepare(`SELECT * FROM participants WHERE game_id = ? ORDER BY idx`),
     participantByInvite: db.prepare(`SELECT * FROM participants WHERE game_id = ? AND invite_hash = ?`),
-    setIdentity: db.prepare(`UPDATE participants SET identity = ? WHERE game_id = ? AND idx = ? AND identity IS NULL`),
+    setIdentity: db.prepare(
+      `UPDATE participants SET identity = ?, exchange_key = ?, auth_hash = ?
+       WHERE game_id = ? AND idx = ? AND identity IS NULL`,
+    ),
+    insertExclusion: db.prepare(`INSERT OR IGNORE INTO exclusions (game_id, a, b) VALUES (?, ?, ?)`),
+    exclusions: db.prepare(`SELECT a, b FROM exclusions WHERE game_id = ? ORDER BY a, b`),
+    upsertShare: db.prepare(
+      `INSERT INTO key_shares (game_id, from_idx, to_idx, ciphertext) VALUES (?, ?, ?, ?)
+       ON CONFLICT (game_id, from_idx, to_idx) DO UPDATE SET ciphertext = excluded.ciphertext`,
+    ),
+    shares: db.prepare(`SELECT from_idx, to_idx, ciphertext FROM key_shares WHERE game_id = ? ORDER BY from_idx, to_idx`),
     start: db.prepare(`UPDATE games SET phase = 'sending', root = ? WHERE id = ? AND phase = 'registration'`),
     setPhase: db.prepare(`UPDATE games SET phase = ? WHERE id = ?`),
     nextRound: db.prepare(
@@ -125,14 +155,24 @@ export function openDb(path: string) {
     tx,
     insertGame: (g: Omit<GameRow, 'phase' | 'round' | 'root' | 'restarts'>) =>
       q.insertGame.run(g.id, g.name, g.budget, g.note, g.admin_hash, g.salt, g.created_at),
-    insertParticipant: (p: Omit<ParticipantRow, 'identity'>) =>
+    insertParticipant: (p: Omit<ParticipantRow, 'identity' | 'exchange_key' | 'auth_hash'>) =>
       q.insertParticipant.run(p.game_id, p.idx, p.name, p.invite_hash, p.invite_token),
     game: (id: string) => q.game.get(id) as unknown as GameRow | undefined,
     participants: (id: string) => q.participants.all(id) as unknown as ParticipantRow[],
     participantByInvite: (id: string, hash: string) =>
       q.participantByInvite.get(id, hash) as unknown as ParticipantRow | undefined,
-    setIdentity: (id: string, idx: number, identity: string) =>
-      Number(q.setIdentity.run(identity, id, idx).changes) === 1,
+    setIdentity: (id: string, idx: number, identity: string, exchangeKey: string, authHash: string) =>
+      Number(q.setIdentity.run(identity, exchangeKey, authHash, id, idx).changes) === 1,
+    insertExclusion: (id: string, a: number, b: number) => q.insertExclusion.run(id, Math.min(a, b), Math.max(a, b)),
+    exclusions: (id: string) =>
+      (q.exclusions.all(id) as { a: number; b: number }[]).map((r) => [Number(r.a), Number(r.b)] as [number, number]),
+    upsertShare: (id: string, from: number, to: number, ciphertext: string) => q.upsertShare.run(id, from, to, ciphertext),
+    shares: (id: string) =>
+      (q.shares.all(id) as { from_idx: number; to_idx: number; ciphertext: string }[]).map((r) => ({
+        from: Number(r.from_idx),
+        to: Number(r.to_idx),
+        ciphertext: r.ciphertext,
+      })),
     start: (id: string, root: string) => Number(q.start.run(root, id).changes) === 1,
     setPhase: (id: string, phase: Phase) => q.setPhase.run(phase, id),
     nextRound: (id: string, round: number) => Number(q.nextRound.run(id, round).changes) === 1,

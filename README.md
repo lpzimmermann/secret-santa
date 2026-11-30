@@ -16,7 +16,7 @@ npm run build
 npm start             # http://localhost:3000
 ```
 
-Entwicklung mit Hot Reload: `npm run dev` (Vite auf :5173, API auf :3000).
+Entwicklung mit Hot Reload: `npm run dev` (Vite auf :5173, leitet `/api` und `/crs` an :3000 weiter).
 
 ### Docker
 
@@ -61,6 +61,20 @@ benötigt – auch nicht Aztecs CRS-CDN (siehe unten).
   beweist sie das per ZK (`mode = 1`, Gleichheit statt Ungleichheit) und die Runde startet neu mit neuer `eventId`.
   Nur der Besitzer dieses letzten Loses kann den Neustart auslösen; die neue Runde ist unverknüpfbar mit der alten
   (neue Nullifier, neue RSA-Schlüssel).
+- **Ausschlüsse (z. B. Paare):** Beim Anlegen lassen sich Gruppen angeben, die sich nicht gegenseitig ziehen
+  (eine Gruppe pro Zeile, z. B. `Anna & Ben`). Umsetzung:
+  - Die Identität ist zweistufig: Partner-Schlüssel `k = H(5, sk)`, `id = H(1, k)`, Nullifier `H(2, k, eventId)`.
+  - Partner tauschen `k` automatisch aus, verschlüsselt mit dem RSA-Austauschschlüssel des anderen. Der Server kann
+    `k` nicht lesen; der Empfänger prüft `H(1, k) = id` des Partners. Mit `k` lässt sich nichts im Namen des
+    Partners beweisen, dafür braucht man `sk`.
+  - Der Empfänger-Beweis zeigt: Das gezogene Los gehört weder mir noch einer ausgeschlossenen Person. Die
+    ausgeschlossenen Identitäten setzt der **Server** als Public Inputs ein, man kann sie also nicht weglassen.
+  - Beim Anlegen wird geprüft, ob überhaupt eine gültige Verteilung existiert; die Neustart-Wahrscheinlichkeit wird
+    angezeigt (z. B. 4 Personen mit 1 Paar: ~70 % ohne Neustart, 8 Personen mit 3 Paaren: ~82 %).
+  - Patt-Fall erweitert: Sind alle übrigen Lose für jemanden verboten, beweist er das für jedes Los und die Runde
+    startet neu.
+  - **Bewusster Kompromiss:** Partner können den Nullifier des anderen berechnen und sehen daher, wen der Partner
+    beschenkt. Für Außenstehende ändert sich nichts.
 - **Payload-Bindung:** Der Hash der verschlüsselten Adresse ist Public Input des Empfänger-Beweises.
 
 ### Vertrauensmodell & Grenzen

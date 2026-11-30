@@ -92,6 +92,7 @@ export function Admin({ gameId, token }: { gameId: string; token: string }) {
             </button>
           </div>
           {joined < all && <p className="muted small">Starten geht, sobald alle beigetreten sind.</p>}
+          <Exclusions game={game} />
         </Card>
       )}
 
@@ -111,6 +112,16 @@ export function Admin({ gameId, token }: { gameId: string; token: string }) {
         </Card>
       )}
     </>
+  );
+}
+
+export function Exclusions({ game }: { game: GameState }) {
+  if (!game.exclusions.length) return null;
+  const name = (i: number) => game.participants.find((p) => p.idx === i)?.name ?? '?';
+  return (
+    <p className="muted small">
+      Ziehen sich nicht gegenseitig: {game.exclusions.map(([a, b]) => `${name(a)} ↔ ${name(b)}`).join(', ')}
+    </p>
   );
 }
 

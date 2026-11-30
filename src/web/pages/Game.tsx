@@ -4,6 +4,9 @@ import {
   decodeBackup,
   drawReceiver,
   encodeBackup,
+  excludedPartners,
+  syncKeyShares,
+  type Excluded,
   loadZk,
   myAssignment,
   myNullifier,
@@ -11,6 +14,7 @@ import {
   type Assignment,
   type LocalSecret,
 } from '../../shared/client';
+import { excludedFor } from '../../shared/protocol';
 import { store } from '../storage';
 import { Alert, BASE, Card, CopyButton, errorText, Spinner, Stepper, useGame } from '../ui';
 import { Progress } from './Admin';
@@ -21,18 +25,25 @@ interface Derived {
   /** Someone drew me (I have a Santa). */
   drawn: boolean;
   assignment: Assignment | null;
+  /** Excluded partners and whether we already hold their partner key. */
+  partners: Excluded[];
 }
 
 function useDerived(game: GameState | null, secret: LocalSecret | null) {
   const [d, setD] = useState<Derived | null>(null);
   useEffect(() => {
-    if (!game || !secret || game.phase === 'registration') {
+    if (!game || !secret) {
       setD(null);
       return;
     }
     let stop = false;
     (async () => {
       const zk = await loadZk();
+      const partners = await excludedPartners(zk, game, secret);
+      if (game.phase === 'registration') {
+        if (!stop) setD({ sent: false, drawn: false, assignment: null, partners });
+        return;
+      }
       const own = await myNullifier(zk, secret, game);
       const assignment = await myAssignment(zk, game, secret);
       if (!stop) {
@@ -40,6 +51,7 @@ function useDerived(game: GameState | null, secret: LocalSecret | null) {
           sent: game.slots.some((s) => s.nullifier === own),
           drawn: game.participants.find((p) => p.idx === secret.idx)?.hasSanta ?? false,
           assignment,
+          partners,
         });
       }
     })().catch(() => {});
@@ -67,6 +79,21 @@ export function Game({ gameId }: { gameId: string }) {
   useEffect(() => {
     if (game && secret) store.remember({ id: gameId, name: game.name, role: 'player' });
   }, [game, secret, gameId]);
+
+  // Partner-key exchange runs in the background whenever a partner still lacks our key.
+  useEffect(() => {
+    if (!game || !secret || game.phase === 'done') return;
+    const pending = excludedFor(game.exclusions, secret.idx).some(
+      (j) =>
+        !game.keyShares.some((s) => s.from === secret.idx && s.to === j) &&
+        game.participants.find((p) => p.idx === j)?.exchangeKey,
+    );
+    if (!pending) return;
+    loadZk()
+      .then((zk) => syncKeyShares(BASE, zk, game, secret))
+      .then(() => refresh())
+      .catch(() => {});
+  }, [game, secret, refresh]);
 
   async function run(fn: () => Promise<void>) {
     setBusy(true);
@@ -100,7 +127,7 @@ export function Game({ gameId }: { gameId: string }) {
       const res = await drawReceiver(BASE, zk, fresh, secret!, details, setStatus);
       if (res.kind === 'restarted') {
         setInfo(
-          'Es war nur noch dein eigenes Los übrig. Die Runde wurde deshalb neu gestartet – alle werfen ihr Los noch einmal in den Hut. Das passiert beim Wichteln manchmal und verrät nichts über die neue Runde.',
+          'Für dich war kein erlaubtes Los mehr übrig (nur dein eigenes oder das deines Partners). Die Runde wurde deshalb neu gestartet – alle werfen ihr Los noch einmal in den Hut. Das passiert beim Wichteln manchmal und verrät nichts über die neue Runde.',
         );
       } else {
         setInfo('Gezogen! Dein Wichtel bekommt deine Adresse verschlüsselt.');
@@ -129,6 +156,7 @@ export function Game({ gameId }: { gameId: string }) {
           <p className="muted">
             Angemeldet als <b>{secret.name}</b>
           </p>
+          {derived && derived.partners.length > 0 && <PartnerStatus partners={derived.partners} />}
           {err && <Alert>{err}</Alert>}
           {info && <Alert kind="success">{info}</Alert>}
           {busy && (
@@ -194,6 +222,20 @@ export function Game({ gameId }: { gameId: string }) {
         </>
       )}
     </>
+  );
+}
+
+function PartnerStatus({ partners }: { partners: Excluded[] }) {
+  return (
+    <p className="muted small">
+      Du ziehst nicht:{' '}
+      {partners.map((p, i) => (
+        <span key={p.idx}>
+          {i > 0 && ', '}
+          <b>{p.name}</b> {p.key ? '🔑✓' : '(Schlüsselaustausch ausstehend – öffnet die Seite, sobald beide beigetreten sind)'}
+        </span>
+      ))}
+    </p>
   );
 }
 

@@ -1,5 +1,7 @@
 import { useState } from 'react';
-import { join, loadZk, newSecret } from '../../shared/client';
+import { join, loadZk, newSecret, syncKeyShares, type LocalSecret } from '../../shared/client';
+import type { GameState } from '../../shared/api';
+import { api } from '../../shared/client';
 import { store } from '../storage';
 import { Alert, BASE, Card, errorText, navigate, Spinner, useGame } from '../ui';
 
@@ -14,11 +16,14 @@ export function Join({ gameId, invite }: { gameId: string; invite: string }) {
     setErr(null);
     try {
       const zk = await loadZk();
-      // idx/name are filled in from the server response below.
-      const secret = newSecret(gameId, -1, '');
-      const res = await join(BASE, zk, gameId, invite, secret);
-      const saved = { ...secret, idx: res.idx, name: res.name };
+      const saved: LocalSecret = await join(BASE, zk, gameId, invite, await newSecret(gameId));
       store.saveSecret(saved);
+      // Hand our partner key to excluded partners who already joined (the rest happens later).
+      try {
+        await syncKeyShares(BASE, zk, await api<GameState>(BASE, `/api/games/${gameId}`), saved);
+      } catch {
+        /* retried automatically on the game page */
+      }
       store.remember({ id: gameId, name: game?.name ?? 'Wichteln', role: 'player' });
       navigate(`/g/${gameId}`);
     } catch (e) {

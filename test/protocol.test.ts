@@ -18,6 +18,7 @@ import {
   myNullifier,
   newSecret,
   submitSender,
+  syncKeyShares,
   type LocalSecret,
   type Zk,
 } from '../src/shared/client.js';
@@ -42,56 +43,186 @@ after(async () => close());
 
 const state = (id: string) => api<GameState>(base, `/api/games/${id}`);
 
-async function setupGame(names: string[]) {
-  const created = await api<CreateGameResponse>(base, '/api/games', { body: { name: 'Test', participants: names } });
+async function setupGame(names: string[], exclusions: string[][] = []) {
+  const created = await api<CreateGameResponse>(base, '/api/games', { body: { name: 'Test', participants: names, exclusions } });
   const secrets: LocalSecret[] = [];
   for (const inv of created.invites) {
-    const s = newSecret(created.id, inv.idx, inv.name);
-    await join(base, zk, created.id, inv.token, s);
-    secrets.push(s);
+    secrets.push(await join(base, zk, created.id, inv.token, await newSecret(created.id)));
   }
   await api(base, `/api/games/${created.id}/start`, { method: 'POST', body: {}, admin: created.adminToken });
   return { created, secrets };
 }
 
+/** Everyone opens the page (key shares get exchanged) and drops their note into the hat. */
 async function allSend(id: string, secrets: LocalSecret[]) {
+  for (const s of secrets) await syncKeyShares(base, zk, await state(id), s);
   for (let i = 0; i < secrets.length; i++) {
     await submitSender(base, zk, await state(id), secrets[i], (s) => (secrets[i] = s));
   }
 }
 
-test('full game produces a derangement and delivers encrypted addresses', async () => {
-  const names = ['Anna', 'Ben', 'Clara', 'David', 'Emil'];
-  const { created, secrets } = await setupGame(names);
-  await allSend(created.id, secrets);
-  assert.equal((await state(created.id)).phase, 'receiving');
-
+/** Plays a game to the end, restarting on deadlocks. Returns giver name -> receiver name. */
+async function playToEnd(id: string, secrets: LocalSecret[]) {
   let restarts = 0;
-  for (let guard = 0; guard < 50; guard++) {
-    const g = await state(created.id);
+  for (let guard = 0; guard < 200; guard++) {
+    const g = await state(id);
     if (g.phase === 'done') break;
     if (g.phase === 'sending') {
-      await allSend(created.id, secrets);
+      await allSend(id, secrets);
       continue;
     }
     const i = secrets.findIndex((s) => !g.participants[s.idx].hasSanta);
     const res = await drawReceiver(base, zk, g, secrets[i], { address: `Straße ${i}`, wishes: `Wunsch ${i}` });
     if (res.kind === 'restarted') restarts++;
   }
-
-  const g = await state(created.id);
+  const g = await state(id);
   assert.equal(g.phase, 'done');
   assert.equal(g.restarts, restarts);
-  const receivers = new Set<number>();
+  const result = new Map<string, string>();
   for (const s of secrets) {
     const a = await myAssignment(zk, g, s);
     assert.ok(a, 'every sender has a receiver');
-    assert.notEqual(a.receiverName, s.name, 'nobody gifts themselves');
+    result.set(s.name, a.receiverName);
+  }
+  return { result, restarts, game: g };
+}
+
+const forced = (target: string) => <T>(xs: T[]) => {
+  const hit = xs.find((x) => (x as { nullifier: string }).nullifier === target);
+  assert.ok(hit, 'forced slot must be a candidate');
+  return hit;
+};
+
+test('full game produces a derangement and delivers encrypted addresses', async () => {
+  const names = ['Anna', 'Ben', 'Clara', 'David', 'Emil'];
+  const { created, secrets } = await setupGame(names);
+  await allSend(created.id, secrets);
+  assert.equal((await state(created.id)).phase, 'receiving');
+  const { result, game } = await playToEnd(created.id, secrets);
+  for (const [giver, receiver] of result) assert.notEqual(giver, receiver, 'nobody gifts themselves');
+  assert.equal(new Set(result.values()).size, names.length, 'assignment is a permutation');
+  for (const s of secrets) {
+    const a = (await myAssignment(zk, game, s))!;
     const rIdx = names.indexOf(a.receiverName);
-    receivers.add(rIdx);
     assert.deepEqual(a.details, { address: `Straße ${rIdx}`, wishes: `Wunsch ${rIdx}` });
   }
-  assert.equal(receivers.size, names.length, 'assignment is a permutation');
+});
+
+test('partners never draw each other', async () => {
+  const names = ['Anna', 'Ben', 'Clara', 'David', 'Emil', 'Fiona'];
+  const couples = [['Anna', 'Ben'], ['Clara', 'David']];
+  const partner = new Map([['Anna', 'Ben'], ['Ben', 'Anna'], ['Clara', 'David'], ['David', 'Clara']]);
+  for (let gameNo = 0; gameNo < 3; gameNo++) {
+    const { created, secrets } = await setupGame(names, couples);
+    const { result } = await playToEnd(created.id, secrets);
+    for (const [giver, receiver] of result) {
+      assert.notEqual(giver, receiver);
+      assert.notEqual(partner.get(giver), receiver, `${giver} must not gift their partner`);
+    }
+    assert.equal(new Set(result.values()).size, names.length);
+  }
+});
+
+test('deadlock with only the partner slot left restarts the round', async () => {
+  // Anna & Ben are partners. Ben takes Clara's slot, Clara takes David's, David takes Anna's:
+  // Anna is left with only Ben's slot.
+  const { created, secrets } = await setupGame(['Anna', 'Ben', 'Clara', 'David'], [['Anna', 'Ben']]);
+  const [anna, ben, clara, david] = [0, 1, 2, 3];
+  await allSend(created.id, secrets);
+  let g = await state(created.id);
+  const own = await Promise.all(secrets.map((s) => myNullifier(zk, s, g)));
+  const d = { address: 'x', wishes: '' };
+  assert.equal((await drawReceiver(base, zk, g, secrets[ben], d, undefined, forced(own[clara]))).kind, 'drawn');
+  g = await state(created.id);
+  assert.equal((await drawReceiver(base, zk, g, secrets[clara], d, undefined, forced(own[david]))).kind, 'drawn');
+  g = await state(created.id);
+  assert.equal((await drawReceiver(base, zk, g, secrets[david], d, undefined, forced(own[anna]))).kind, 'drawn');
+  g = await state(created.id);
+  assert.equal((await drawReceiver(base, zk, g, secrets[anna], d)).kind, 'restarted');
+  g = await state(created.id);
+  assert.equal(g.phase, 'sending');
+  assert.equal(g.round, 1);
+});
+
+test('the circuit and server refuse a partner draw', async () => {
+  const { created, secrets } = await setupGame(['Anna', 'Ben', 'Clara', 'David'], [['Anna', 'Ben']]);
+  await allSend(created.id, secrets);
+  const g = await state(created.id);
+  const benSlot = await myNullifier(zk, secrets[1], g);
+  const annaId = g.participants[0].identity!;
+  const benId = g.participants[1].identity!;
+  const { partnerKeyOf } = await import('../src/shared/protocol.js');
+  const benKey = toHex(await partnerKeyOf(zk.hash, BigInt(secrets[1].sk)));
+  const zero = toHex(0n);
+  // Honest inputs: the circuit itself refuses to prove a draw of the partner's slot.
+  await assert.rejects(
+    zk.prove('receiver', {
+      sk: secrets[0].sk,
+      excluded_keys: [benKey, zero, zero, zero],
+      receiver_id: annaId,
+      event_id: g.eventId,
+      sender_nullifier: benSlot,
+      payload_hash: toHex(7n),
+      mode: zero,
+      excluded_ids: [benId, zero, zero, zero],
+    }),
+  );
+  // Cheating by leaving the exclusion out: provable, but the server uses its own exclusion list.
+  const payload = '{"v":1,"k":"x","iv":"x","c":"x"}';
+  const proof = await zk.prove('receiver', {
+    sk: secrets[0].sk,
+    excluded_keys: [zero, zero, zero, zero],
+    receiver_id: annaId,
+    event_id: g.eventId,
+    sender_nullifier: benSlot,
+    payload_hash: toHex(await sha256ToField(payload)),
+    mode: zero,
+    excluded_ids: [zero, zero, zero, zero],
+  });
+  await assert.rejects(
+    api(base, `/api/games/${created.id}/receivers`, { body: { round: 0, receiverIdx: 0, nullifier: benSlot, payload, proof } }),
+    /Ungültiger Beweis/,
+  );
+});
+
+test('exclusions: infeasible setups are rejected, shares are authenticated and verified', async () => {
+  await assert.rejects(
+    api(base, '/api/games', { body: { name: 'T', participants: ['A', 'B', 'C'], exclusions: [['A', 'B']] } }),
+    /keine gültige Verteilung/,
+  );
+  await assert.rejects(
+    api(base, '/api/games', { body: { name: 'T', participants: ['A', 'B', 'C'], exclusions: [['A', 'X']] } }),
+    /nicht in der Teilnehmerliste/,
+  );
+  const ok = await api<CreateGameResponse>(base, '/api/games', {
+    body: { name: 'T', participants: ['A', 'B', 'C', 'D'], exclusions: [['A', 'B']] },
+  });
+  assert.ok(ok.successRate > 0 && ok.successRate <= 1);
+
+  const { created, secrets } = await setupGame(['Anna', 'Ben', 'Clara', 'David'], [['Anna', 'Ben']]);
+  const g = await state(created.id);
+  const share = (from: number, to: number, participantToken: string, ciphertext = 'AAAA') =>
+    api(base, `/api/games/${created.id}/shares`, { body: { from, to, participantToken, ciphertext } });
+  await assert.rejects(share(1, 0, 'wrong-token'), /Nicht berechtigt/);
+  await assert.rejects(share(2, 0, secrets[2].participantToken), /Kein Ausschluss/);
+  // Ben (authenticated) uploads garbage for Anna: Anna's client rejects it as "missing key".
+  const fake = await crypto.subtle.importKey('spki', base64ToBytes(g.participants[0].exchangeKey!) as BufferSource, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt']);
+  const garbage = new Uint8Array(await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, fake, new TextEncoder().encode(toHex(randomField()))));
+  const { bytesToBase64 } = await import('../src/shared/protocol.js');
+  await share(1, 0, secrets[1].participantToken, bytesToBase64(garbage));
+  await syncKeyShares(base, zk, await state(created.id), secrets[0]);
+  for (let i = 0; i < 4; i++) await submitSender(base, zk, await state(created.id), secrets[i], (s) => (secrets[i] = s));
+  await assert.rejects(
+    drawReceiver(base, zk, await state(created.id), secrets[0], { address: 'a', wishes: '' }),
+    /Partner-Schlüssel von Ben/,
+  );
+  // Ben opens the page again with a real share... his client skips because one exists; re-upload explicitly.
+  const { partnerKeyOf } = await import('../src/shared/protocol.js');
+  const realK = toHex(await partnerKeyOf(zk.hash, BigInt(secrets[1].sk)));
+  const real = new Uint8Array(await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, fake, new TextEncoder().encode(realK)));
+  await share(1, 0, secrets[1].participantToken, bytesToBase64(real));
+  const res = await drawReceiver(base, zk, await state(created.id), secrets[0], { address: 'a', wishes: '' });
+  assert.ok(res.kind === 'drawn' || res.kind === 'restarted');
 });
 
 test('deadlock (last receiver only has own slot) restarts the round', async () => {
@@ -100,7 +231,6 @@ test('deadlock (last receiver only has own slot) restarts the round', async () =
   let g = await state(created.id);
   const own = await Promise.all(secrets.map((s) => myNullifier(zk, s, g)));
   // Force: A takes B's slot, B takes A's slot -> C is left with only C's own slot.
-  const forced = (target: string) => <T>(xs: T[]) => xs.find((x) => (x as { nullifier: string }).nullifier === target)!;
   assert.equal((await drawReceiver(base, zk, g, secrets[0], { address: 'a', wishes: '' }, undefined, forced(own[1]))).kind, 'drawn');
   g = await state(created.id);
   assert.equal((await drawReceiver(base, zk, g, secrets[1], { address: 'b', wishes: '' }, undefined, forced(own[0]))).kind, 'drawn');
@@ -159,9 +289,8 @@ test('server rejects double entries, forged proofs and wrong public inputs', asy
 
 test('invites are single use and registration closes on start', async () => {
   const created = await api<CreateGameResponse>(base, '/api/games', { body: { name: 'T', participants: ['a', 'b', 'c'] } });
-  const s = newSecret(created.id, 0, 'a');
-  await join(base, zk, created.id, created.invites[0].token, s);
-  await assert.rejects(join(base, zk, created.id, created.invites[0].token, newSecret(created.id, 0, 'a')), /bereits verwendet/);
+  await join(base, zk, created.id, created.invites[0].token, await newSecret(created.id));
+  await assert.rejects(join(base, zk, created.id, created.invites[0].token, await newSecret(created.id)), /bereits verwendet/);
   await assert.rejects(api(base, `/api/games/${created.id}/start`, { method: 'POST', body: {}, admin: created.adminToken }), /Noch nicht beigetreten/);
   await assert.rejects(api(base, `/api/games/${created.id}/start`, { method: 'POST', body: {}, admin: 'nope' }), /Admin/);
 });
@@ -180,6 +309,8 @@ test('a participant cannot produce a proof for drawing their own slot', async ()
       sender_nullifier: own,
       payload_hash: toHex(5n),
       mode: toHex(0n),
+      excluded_keys: [toHex(0n), toHex(0n), toHex(0n), toHex(0n)],
+      excluded_ids: [toHex(0n), toHex(0n), toHex(0n), toHex(0n)],
     }),
   );
 });

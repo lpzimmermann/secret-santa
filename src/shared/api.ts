@@ -9,6 +9,15 @@ export interface PublicParticipant {
   identity: string | null;
   /** Whether this participant has already been assigned as a receiver in the current round. */
   hasSanta: boolean;
+  /** RSA-OAEP public key (SPKI, base64) used to receive partner keys, null until joined. */
+  exchangeKey: string | null;
+}
+
+/** A partner key `k` encrypted from one participant to an excluded partner. */
+export interface KeyShare {
+  from: number;
+  to: number;
+  ciphertext: string;
 }
 
 export interface PublicSlot {
@@ -41,11 +50,16 @@ export interface GameState {
   slots: PublicSlot[];
   /** Number of rounds restarted because of an end-game deadlock. */
   restarts: number;
+  /** Symmetric exclusion pairs (participant indices): they must not draw each other. */
+  exclusions: [number, number][];
+  keyShares: KeyShare[];
 }
 
 export interface CreateGameRequest {
   name: string;
   participants: string[];
+  /** Groups of names that must not draw each other (e.g. [["Anna", "Ben"]]). */
+  exclusions?: string[][];
   budget?: string;
   note?: string;
 }
@@ -61,11 +75,28 @@ export interface CreateGameResponse {
   id: string;
   adminToken: string;
   invites: Invite[];
+  /** Estimated probability that a round completes without a deadlock restart. */
+  successRate: number;
 }
 
 export interface JoinRequest {
   inviteToken: string;
   identity: string;
+  exchangeKey: string;
+}
+
+export interface JoinResponse {
+  idx: number;
+  name: string;
+  /** Authenticates this participant's key-share uploads (not used for anonymous steps). */
+  participantToken: string;
+}
+
+export interface ShareRequest {
+  from: number;
+  participantToken: string;
+  to: number;
+  ciphertext: string;
 }
 
 export interface SenderRequest {
@@ -87,8 +118,8 @@ export interface ReceiverRequest {
 export interface DeadlockRequest {
   round: number;
   receiverIdx: number;
-  nullifier: string;
-  proof: string;
+  /** One proof per remaining open slot, each showing that slot is forbidden for the receiver. */
+  proofs: { nullifier: string; proof: string }[];
 }
 
 export interface ApiError {

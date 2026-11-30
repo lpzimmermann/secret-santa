@@ -4,11 +4,14 @@
 export const TREE_DEPTH = 6;
 export const MAX_PARTICIPANTS = 2 ** TREE_DEPTH;
 export const MIN_PARTICIPANTS = 3;
+/** Maximum number of excluded people per participant (fixed circuit size). */
+export const MAX_EXCLUSIONS = 4;
 
 export const DOMAIN_ID = 1n;
 export const DOMAIN_NULL = 2n;
 export const DOMAIN_NODE = 3n;
 export const DOMAIN_EVENT = 4n;
+export const DOMAIN_KEY = 5n;
 
 /** Scalar field modulus of BN254 (the field Noir/Barretenberg circuits work in). */
 export const FIELD_MODULUS = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
@@ -87,11 +90,20 @@ export function bytesToBase64(b: Uint8Array): string {
 // Protocol values
 // ---------------------------------------------------------------------------
 
-/** The paper's `address`: a public identity commitment derived from the participant's secret. */
-export const identityOf = (h: Hasher, sk: bigint) => h([DOMAIN_ID, sk]);
+/**
+ * Partner key k = H(DOMAIN_KEY, sk). Shared only with excluded partners: it lets them compute
+ * your nullifiers, but every proof made in your name still requires sk.
+ */
+export const partnerKeyOf = (h: Hasher, sk: bigint) => h([DOMAIN_KEY, sk]);
 
-/** The paper's `null = hash(sig)`: deterministic per (secret, event). */
-export const nullifierOf = (h: Hasher, sk: bigint, eventId: bigint) => h([DOMAIN_NULL, sk, eventId]);
+/** The paper's `address`: a public identity commitment, id = H(DOMAIN_ID, k). */
+export const identityOfKey = (h: Hasher, k: bigint) => h([DOMAIN_ID, k]);
+export const identityOf = async (h: Hasher, sk: bigint) => identityOfKey(h, await partnerKeyOf(h, sk));
+
+/** The paper's `null = hash(sig)`: deterministic per (key, event). */
+export const nullifierOfKey = (h: Hasher, k: bigint, eventId: bigint) => h([DOMAIN_NULL, k, eventId]);
+export const nullifierOf = async (h: Hasher, sk: bigint, eventId: bigint) =>
+  nullifierOfKey(h, await partnerKeyOf(h, sk), eventId);
 
 /** Unique event id per game and round (the paper's contract address || nonce). */
 export const eventIdOf = (h: Hasher, gameSalt: bigint, round: number) => h([DOMAIN_EVENT, gameSalt, BigInt(round)]);
@@ -137,8 +149,75 @@ export function receiverPublicInputs(p: {
   senderNullifier: bigint;
   payloadHash: bigint;
   mode: 0 | 1;
+  excludedIds: bigint[];
 }): string[] {
-  return [p.receiverId, p.eventId, p.senderNullifier, p.payloadHash, BigInt(p.mode)].map(toHex);
+  return [p.receiverId, p.eventId, p.senderNullifier, p.payloadHash, BigInt(p.mode), ...padExcluded(p.excludedIds)].map(
+    toHex,
+  );
+}
+
+export function padExcluded<T extends bigint | string>(ids: T[], zero: T = 0n as T): T[] {
+  if (ids.length > MAX_EXCLUSIONS) throw new Error('too many exclusions');
+  return [...ids, ...Array<T>(MAX_EXCLUSIONS - ids.length).fill(zero)];
+}
+
+// ---------------------------------------------------------------------------
+// Exclusions (e.g. partners must not draw each other)
+// ---------------------------------------------------------------------------
+
+/** Symmetric exclusion pairs [a, b] with a < b, by participant index. */
+export type ExclusionPair = [number, number];
+
+/** Indices excluded for participant `idx`. */
+export function excludedFor(pairs: ExclusionPair[], idx: number): number[] {
+  return pairs
+    .flatMap(([a, b]) => (a === idx ? [b] : b === idx ? [a] : []))
+    .sort((x, y) => x - y);
+}
+
+/** Whether some valid assignment exists: a permutation without fixed points and excluded pairs. */
+export function assignmentExists(n: number, pairs: ExclusionPair[]): boolean {
+  const forbidden = new Set(pairs.flatMap(([a, b]) => [`${a}:${b}`, `${b}:${a}`]));
+  const allowed = (giver: number, receiver: number) => giver !== receiver && !forbidden.has(`${giver}:${receiver}`);
+  // Bipartite matching givers -> receivers (Kuhn's algorithm).
+  const matchOfReceiver = new Array<number>(n).fill(-1);
+  const tryAssign = (giver: number, seen: boolean[]): boolean => {
+    for (let r = 0; r < n; r++) {
+      if (!allowed(giver, r) || seen[r]) continue;
+      seen[r] = true;
+      if (matchOfReceiver[r] < 0 || tryAssign(matchOfReceiver[r], seen)) {
+        matchOfReceiver[r] = giver;
+        return true;
+      }
+    }
+    return false;
+  };
+  for (let g = 0; g < n; g++) if (!tryAssign(g, new Array<boolean>(n).fill(false))) return false;
+  return true;
+}
+
+/**
+ * Estimates how often a round completes without a restart, simulating the real process:
+ * receivers draw in random order, each uniformly among slots allowed for them.
+ */
+export function estimateSuccessRate(n: number, pairs: ExclusionPair[], runs = 2000): number {
+  const forbidden = new Set(pairs.flatMap(([a, b]) => [`${a}:${b}`, `${b}:${a}`]));
+  let ok = 0;
+  for (let run = 0; run < runs; run++) {
+    const open = new Set(Array.from({ length: n }, (_, i) => i)); // slot i belongs to participant i
+    const order = Array.from({ length: n }, (_, i) => i).sort(() => Math.random() - 0.5);
+    let stuck = false;
+    for (const receiver of order) {
+      const candidates = [...open].filter((s) => s !== receiver && !forbidden.has(`${s}:${receiver}`));
+      if (!candidates.length) {
+        stuck = true;
+        break;
+      }
+      open.delete(candidates[Math.floor(Math.random() * candidates.length)]);
+    }
+    if (!stuck) ok++;
+  }
+  return ok / runs;
 }
 
 /** Payload hash used for deadlock proofs, where no delivery address is sent. */

@@ -28,7 +28,11 @@ export interface KnownGame {
 }
 
 export const store = {
-  secret: (gameId: string) => read<LocalSecret>(key(gameId)),
+  // Secrets from older app versions (v1) are incompatible with the current circuits.
+  secret: (gameId: string) => {
+    const s = read<LocalSecret>(key(gameId));
+    return s?.v === 2 ? s : null;
+  },
   saveSecret: (s: LocalSecret) => write(key(s.gameId), s),
   adminToken: (gameId: string) => read<string>(ADMIN(gameId)),
   saveAdminToken: (gameId: string, token: string) => write(ADMIN(gameId), token),

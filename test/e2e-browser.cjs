@@ -19,6 +19,7 @@ const SP = process.argv[2] ?? require('os').tmpdir();
   await admin.goto(BASE);
   await admin.screenshot({ path: SP + '/01-home.png', fullPage: true });
   await admin.fill('textarea', 'Anna\nBen\nClara\nDavid');
+  await admin.fill('textarea[placeholder^="Anna, Ben"]', 'Anna & Ben');
   await admin.fill('input[placeholder="z. B. 20 €"]', '25 €');
   await admin.click('text=Runde erstellen');
   await admin.waitForSelector('text=Einladungen verschicken');
@@ -70,6 +71,7 @@ const SP = process.argv[2] ?? require('os').tmpdir();
     }
     if (!restarted) break;
   }
+  const partner = { Anna: 'Ben', Ben: 'Anna' };
   for (const p of players) {
     await p.page.reload();
     await p.page.waitForSelector('text=Dein Wichtelkind', { timeout: 60000 });
@@ -77,7 +79,9 @@ const SP = process.argv[2] ?? require('os').tmpdir();
     const big = await p.page.locator('.big').textContent();
     const addr = await p.page.locator('.addr').textContent();
     console.log(`${p.name} -> ${big} | ${addr.replace(/\n/g, ' / ')}`);
+    if (big === p.name || partner[p.name] === big) throw new Error(`invalid assignment ${p.name} -> ${big}`);
   }
+  console.log('restarts:', round);
   await players[1].page.screenshot({ path: SP + '/06-result.png', fullPage: true });
   const mobile = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const mp = await mobile.newPage();
