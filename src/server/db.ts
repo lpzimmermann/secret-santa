@@ -31,9 +31,7 @@ export interface SlotRow {
   round: number;
   nullifier: string;
   r: string;
-  public_key: string;
   receiver_idx: number | null;
-  payload: string | null;
 }
 
 export function openDb(path: string) {
@@ -82,9 +80,9 @@ export function openDb(path: string) {
       round INTEGER NOT NULL,
       nullifier TEXT NOT NULL,
       r TEXT NOT NULL,
-      public_key TEXT NOT NULL,
+      public_key TEXT NOT NULL DEFAULT '', -- unused (no delivery addresses); kept for old databases
       receiver_idx INTEGER,
-      payload TEXT,
+      payload TEXT, -- unused; kept for old databases
       PRIMARY KEY (game_id, round, nullifier),
       UNIQUE (game_id, round, r),
       UNIQUE (game_id, round, receiver_idx)
@@ -130,10 +128,10 @@ export function openDb(path: string) {
     slotByR: db.prepare(`SELECT 1 FROM slots WHERE game_id = ? AND round = ? AND r = ?`),
     slotOfReceiver: db.prepare(`SELECT 1 FROM slots WHERE game_id = ? AND round = ? AND receiver_idx = ?`),
     insertSlot: db.prepare(
-      `INSERT INTO slots (game_id, round, nullifier, r, public_key) VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO slots (game_id, round, nullifier, r, public_key) VALUES (?, ?, ?, ?, '')`,
     ),
     claimSlot: db.prepare(
-      `UPDATE slots SET receiver_idx = ?, payload = ?
+      `UPDATE slots SET receiver_idx = ?
        WHERE game_id = ? AND round = ? AND nullifier = ? AND receiver_idx IS NULL`,
     ),
   };
@@ -183,10 +181,9 @@ export function openDb(path: string) {
     openSlotCount: (id: string, round: number) => Number((q.openSlotCount.get(id, round) as { n: number }).n),
     rTaken: (id: string, round: number, r: string) => q.slotByR.get(id, round, r) !== undefined,
     receiverHasSlot: (id: string, round: number, idx: number) => q.slotOfReceiver.get(id, round, idx) !== undefined,
-    insertSlot: (id: string, round: number, nullifier: string, r: string, publicKey: string) =>
-      q.insertSlot.run(id, round, nullifier, r, publicKey),
-    claimSlot: (id: string, round: number, nullifier: string, receiverIdx: number, payload: string) =>
-      Number(q.claimSlot.run(receiverIdx, payload, id, round, nullifier).changes) === 1,
+    insertSlot: (id: string, round: number, nullifier: string, r: string) => q.insertSlot.run(id, round, nullifier, r),
+    claimSlot: (id: string, round: number, nullifier: string, receiverIdx: number) =>
+      Number(q.claimSlot.run(receiverIdx, id, round, nullifier).changes) === 1,
   };
 }
 

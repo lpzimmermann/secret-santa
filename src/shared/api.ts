@@ -23,14 +23,10 @@ export interface KeyShare {
 export interface PublicSlot {
   /** Sender nullifier (hex). */
   nullifier: string;
-  /** Sender randomness r = sha256(publicKey) as field (hex). */
+  /** Sender randomness r (hex), chosen anonymously by the sender. */
   r: string;
-  /** Sender RSA-OAEP public key (SPKI, base64). */
-  publicKey: string;
   /** Index of the participant who drew this slot, if any. */
   receiverIdx: number | null;
-  /** Encrypted delivery details for the sender (JSON string), if any. */
-  payload: string | null;
 }
 
 export interface GameState {
@@ -102,7 +98,6 @@ export interface ShareRequest {
 export interface SenderRequest {
   round: number;
   r: string;
-  publicKey: string;
   nullifier: string;
   proof: string;
 }
@@ -111,7 +106,6 @@ export interface ReceiverRequest {
   round: number;
   receiverIdx: number;
   nullifier: string;
-  payload: string;
   proof: string;
 }
 

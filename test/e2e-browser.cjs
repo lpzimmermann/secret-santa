@@ -21,6 +21,7 @@ const SP = process.argv[2] ?? require('os').tmpdir();
   await admin.fill('textarea', 'Anna\nBen\nClara\nDavid');
   await admin.fill('textarea[placeholder^="Anna, Ben"]', 'Anna & Ben');
   await admin.fill('input[placeholder="z. B. 20 €"]', '25 €');
+  await admin.fill('input[placeholder="Bescherung am 15. Dezember"]', 'Bescherung am 15. Dezember');
   await admin.click('text=Runde erstellen');
   await admin.waitForSelector('text=Einladungen verschicken');
   const [, gameId, , adminToken] = new URL(admin.url()).hash.replace('#/', '').split('/');
@@ -59,11 +60,9 @@ const SP = process.argv[2] ?? require('os').tmpdir();
       const form = p.page.locator('text=Schritt 3: Ein Los ziehen');
       await form.waitFor({ timeout: 60000 });
       if (p === players[0] && round === 0) await p.page.screenshot({ path: SP + '/05-draw.png', fullPage: true });
-      await p.page.fill('textarea[placeholder^="Max"]', `${p.name} Weg 1\n1000 Stadt`);
-      await p.page.fill('textarea[placeholder^="Ich mag"]', `${p.name} mag Tee`);
       await p.page.click('button:has-text("Los ziehen")');
       const res = await Promise.race([
-        p.page.waitForSelector('text=Gezogen!', { timeout: 120000 }).then(() => 'drawn'),
+        p.page.waitForSelector('text=Gezogen! 🎉', { timeout: 120000 }).then(() => 'drawn'),
         p.page.waitForSelector('text=neu gestartet –', { timeout: 120000 }).then(() => 'restarted'),
       ]);
       console.log(p.name, res);
@@ -77,8 +76,7 @@ const SP = process.argv[2] ?? require('os').tmpdir();
     await p.page.waitForSelector('text=Dein Wichtelkind', { timeout: 60000 });
     await p.page.waitForTimeout(1500);
     const big = await p.page.locator('.big').textContent();
-    const addr = await p.page.locator('.addr').textContent();
-    console.log(`${p.name} -> ${big} | ${addr.replace(/\n/g, ' / ')}`);
+    console.log(`${p.name} -> ${big}`);
     if (big === p.name || partner[p.name] === big) throw new Error(`invalid assignment ${p.name} -> ${big}`);
   }
   console.log('restarts:', round);

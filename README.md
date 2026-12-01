@@ -5,7 +5,7 @@ Web-App für anonymes Wichteln (Secret Santa) mit Zero-Knowledge-Beweisen – ei
 
 - Niemand kann sich selbst ziehen oder doppelt mitmachen – das erzwingen ZK-Beweise, nicht der Server.
 - Weder der Server noch die anderen Teilnehmenden erfahren, wer wen beschenkt.
-- Die Lieferadresse wird für den jeweiligen Wichtel verschlüsselt (RSA-OAEP-2048 + AES-256-GCM).
+- Gezogen wird erst, wenn alle Lose im Hut sind. Optional schließen sich Paare gegenseitig aus.
 - Beweise werden im Browser erzeugt (Noir + Barretenberg/UltraHonk, ~1–2 s) und auf dem Server verifiziert.
 
 ## Schnellstart
@@ -44,10 +44,10 @@ benötigt – auch nicht Aztecs CRS-CDN (siehe unten).
 
 | Schritt | Paper | In der App |
 | --- | --- | --- |
-| 1 Setup | Lead registriert Adressen im Teilnehmer-Merkle-Tree | Organisator legt Runde an und verschickt persönliche Einladungslinks. Jedes Gerät erzeugt ein Geheimnis `sk` und registriert nur `id = H(1, sk)`. Beim Start wird der Merkle-Root eingefroren. |
-| 2 Sender | Anonym Zufall `r` + Nullifier einreichen (über Relayer), Beweis π<sub>e</sub> | Browser erzeugt RSA-Schlüssel, `r = sha256(PublicKey)`, und beweist: „Ich bin im Tree, mein Nullifier ist `H(2, sk, eventId)`“ – ohne Identität. Der Endpunkt ist unauthentifiziert und protokolliert nichts (Relayer-Rolle). |
-| 3 Empfänger | Empfänger wählt Sender-Slot und beweist `null_r ≠ null_s`, π<sub>c</sub> | Browser zieht zufällig ein fremdes Los, verschlüsselt Adresse/Wünsche mit dessen RSA-Key und beweist privat, dass es nicht das eigene ist. Kollisionen → automatisch neu ziehen. |
-| – | – | Sender findet sein Los über den eigenen Nullifier und entschlüsselt die Adresse. |
+| 1 Setup | Lead registriert Adressen im Teilnehmer-Merkle-Tree | Organisator legt Runde an und verschickt persönliche Einladungslinks. Jedes Gerät erzeugt ein Geheimnis `sk` und registriert nur `id = H(1, H(5, sk))`. Beim Start wird der Merkle-Root eingefroren. |
+| 2 Sender | Anonym Zufall `r` + Nullifier einreichen (über Relayer), Beweis π<sub>e</sub> | Browser wählt eine Zufallszahl `r` und beweist: „Ich bin im Tree, mein Nullifier ist `H(2, sk, eventId)`“ – ohne Identität. Der Endpunkt ist unauthentifiziert und protokolliert nichts (Relayer-Rolle). |
+| 3 Empfänger | Empfänger wählt Sender-Slot und beweist `null_r ≠ null_s`, π<sub>c</sub> | Erst wenn alle Lose im Hut sind (vom Server erzwungen): Browser zieht zufällig ein erlaubtes Los und beweist privat, dass es weder das eigene noch das eines ausgeschlossenen Partners ist. Kollisionen → automatisch neu ziehen. |
+| – | – | Sender findet sein Los über den eigenen Nullifier und sieht, wer es gezogen hat. |
 
 ### Abweichungen vom Paper (bewusst)
 
@@ -75,7 +75,9 @@ benötigt – auch nicht Aztecs CRS-CDN (siehe unten).
     startet neu.
   - **Bewusster Kompromiss:** Partner können den Nullifier des anderen berechnen und sehen daher, wen der Partner
     beschenkt. Für Außenstehende ändert sich nichts.
-- **Payload-Bindung:** Der Hash der verschlüsselten Adresse ist Public Input des Empfänger-Beweises.
+- **Keine Lieferadressen:** Das Paper schlägt RSA-Schlüssel als `r` vor, um Adressen zu verschlüsseln. Da die Geschenke
+  persönlich übergeben werden, ist `r` hier eine reine Zufallszahl. Der Empfänger-Circuit hat weiterhin einen
+  `payload_hash`-Eingang (fest auf 1), falls man das später wieder braucht.
 
 ### Vertrauensmodell & Grenzen
 

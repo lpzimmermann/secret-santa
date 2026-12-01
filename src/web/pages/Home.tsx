@@ -67,9 +67,9 @@ export function Home() {
       <section className="hero">
         <h1>Wichteln, bei dem wirklich niemand schummeln kann.</h1>
         <p>
-          Jede Person wirft anonym ein Los in den Hut und zieht ein fremdes heraus. Zero-Knowledge-Beweise garantieren,
-          dass niemand sich selbst zieht oder doppelt mitmacht – ohne dass der Server (oder irgendwer sonst) erfährt, wer
-          wen beschenkt. Die Lieferadresse geht verschlüsselt nur an deinen Wichtel.
+          Jede Person wirft anonym ein Los in den Hut. Sind alle Lose drin, zieht jede Person ein fremdes heraus.
+          Zero-Knowledge-Beweise garantieren, dass niemand sich selbst (oder den eigenen Partner) zieht oder doppelt
+          mitmacht – ohne dass der Server oder irgendwer sonst erfährt, wer wen beschenkt.
         </p>
       </section>
 
@@ -121,7 +121,7 @@ export function Home() {
               </label>
               <label>
                 Hinweis <small>(optional)</small>
-                <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={1000} placeholder="Bescherung am 24.12." />
+                <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={1000} placeholder="Bescherung am 15. Dezember" />
               </label>
             </div>
             {error && <Alert>{error}</Alert>}
@@ -141,15 +141,15 @@ export function Home() {
               und veröffentlicht nur dessen Hash.
             </li>
             <li>
-              <b>Lose in den Hut.</b> Jede Person reicht anonym einen öffentlichen Schlüssel ein – mit einem Beweis „ich bin
-              dabei und habe noch kein Los abgegeben“, ohne zu verraten, wer sie ist.
+              <b>Lose in den Hut.</b> Jede Person wirft anonym ein Los ein – mit einem Beweis „ich bin dabei und habe noch
+              kein Los abgegeben“, ohne zu verraten, wer sie ist.
             </li>
             <li>
-              <b>Ziehen.</b> Jede Person zieht ein Los und beweist dabei, dass es nicht das eigene ist. Die Adresse wird für
-              den Besitzer des Loses verschlüsselt.
+              <b>Ziehen.</b> Erst wenn alle Lose im Hut sind, zieht jede Person eines und beweist dabei, dass es nicht das
+              eigene (oder das des Partners) ist.
             </li>
             <li>
-              <b>Schenken.</b> Du siehst, wer dein Los gezogen hat, und entschlüsselst die Adresse.
+              <b>Schenken.</b> Du siehst, wer dein Los gezogen hat – diese Person beschenkst du.
             </li>
           </ol>
         </Card>

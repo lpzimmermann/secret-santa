@@ -3,7 +3,7 @@
 import type { ApiError, GameState, JoinResponse, PublicSlot } from './api.js';
 import { circuits, PROOF_OPTIONS, type CircuitName } from './circuits.js';
 import {
-  DEADLOCK_PAYLOAD_HASH,
+  NO_PAYLOAD_HASH,
   base64ToBytes,
   buildTree,
   bytesToBase64,
@@ -20,7 +20,6 @@ import {
   padExcluded,
   partnerKeyOf,
   randomField,
-  sha256ToField,
   toHex,
   treeRoot,
   type Hasher,
@@ -102,10 +101,10 @@ export function loadZk(loadCrs: () => Promise<CrsData> = () => fetchCrs()): Prom
 // Local secrets
 // ---------------------------------------------------------------------------
 
-export interface RoundKeys {
+export interface RsaKeys {
   /** RSA-OAEP private key (JWK). */
   privateKey: JsonWebKey;
-  /** RSA-OAEP public key (SPKI, base64); its hash is the sender randomness r. */
+  /** RSA-OAEP public key (SPKI, base64). */
   publicKey: string;
 }
 
@@ -119,8 +118,7 @@ export interface LocalSecret {
   /** Authenticates uploads of partner-key shares. */
   participantToken: string;
   /** RSA key pair on which excluded partners send us their partner key. */
-  exchange: RoundKeys;
-  rounds: Record<string, RoundKeys>;
+  exchange: RsaKeys;
 }
 
 export async function newSecret(gameId: string): Promise<LocalSecret> {
@@ -132,7 +130,6 @@ export async function newSecret(gameId: string): Promise<LocalSecret> {
     sk: toHex(randomField()),
     participantToken: '',
     exchange: await generateRsaKeys(),
-    rounds: {},
   };
 }
 
@@ -146,7 +143,6 @@ export function decodeBackup(code: string): LocalSecret {
     throw new Error('Ungültiger Wiederherstellungscode');
   }
   fromHex(s.sk);
-  s.rounds ??= {};
   return s;
 }
 
@@ -265,14 +261,13 @@ export async function excludedPartners(zk: Zk, game: GameState, secret: LocalSec
 
 /**
  * Algorithm 3 – put your (anonymous) note into the hat.
- * `persist` is called with the fresh RSA keys before anything is sent, so they are never lost.
+ * The note is a fresh random number r; you recognise your own note later by your nullifier.
  */
 export async function submitSender(
   base: string,
   zk: Zk,
   game: GameState,
   secret: LocalSecret,
-  persist: (s: LocalSecret) => void,
   onStatus: (msg: string) => void = () => {},
 ) {
   if (game.phase !== 'sending') throw new Error('Gerade werden keine Lose angenommen');
@@ -290,14 +285,7 @@ export async function submitSender(
   const nullifier = await myNullifier(zk, secret, game);
   if (game.slots.some((s) => s.nullifier === nullifier)) return { alreadyDone: true };
 
-  let keys = secret.rounds[String(game.round)];
-  if (!keys) {
-    onStatus('Erzeuge RSA-Schlüssel …');
-    keys = await generateRsaKeys();
-    secret = { ...secret, rounds: { ...secret.rounds, [String(game.round)]: keys } };
-    persist(secret);
-  }
-  const r = await sha256ToField(base64ToBytes(keys.publicKey));
+  const r = randomField() || 1n;
 
   onStatus('Erzeuge Zero-Knowledge-Beweis …');
   const proof = await zk.prove('sender', {
@@ -312,28 +300,22 @@ export async function submitSender(
 
   onStatus('Sende anonym …');
   await api(base, `/api/games/${game.id}/senders`, {
-    body: { round: game.round, r: toHex(r), publicKey: keys.publicKey, nullifier, proof },
+    body: { round: game.round, r: toHex(r), nullifier, proof },
   });
   return { alreadyDone: false };
-}
-
-export interface DeliveryDetails {
-  address: string;
-  wishes: string;
 }
 
 export type DrawResult = { kind: 'drawn' } | { kind: 'restarted' } | { kind: 'already' };
 
 /**
- * Algorithm 4 – draw a note from the hat (never your own) and leave your encrypted
- * delivery details for that sender. Retries on collisions; restarts the round on deadlock.
+ * Algorithm 4 – draw a note from the hat: never your own and never an excluded partner's.
+ * Only possible once every note is in the hat. Retries on collisions; restarts the round on deadlock.
  */
 export async function drawReceiver(
   base: string,
   zk: Zk,
   initial: GameState,
   secret: LocalSecret,
-  details: DeliveryDetails,
   onStatus: (msg: string) => void = () => {},
   pick: <T>(xs: T[]) => T = randomPick,
 ): Promise<DrawResult> {
@@ -354,7 +336,7 @@ export async function drawReceiver(
   const excludedIds = padExcluded(excluded.map((e) => e.identity), toHex(0n));
 
   for (let attempt = 0; attempt < 20; attempt++) {
-    if (game.phase !== 'receiving') throw new Error('Gerade wird nicht gezogen');
+    if (game.phase !== 'receiving') throw new Error('Gezogen wird erst, wenn alle Lose im Hut sind');
     if (game.participants.find((p) => p.idx === me.idx)?.hasSanta) return { kind: 'already' };
     const own = await myNullifier(zk, secret, game);
     const eventId = fromHex(game.eventId);
@@ -362,14 +344,14 @@ export async function drawReceiver(
     for (const e of excluded) forbidden.add(toHex(await nullifierOfKey(zk.hash, fromHex(e.key!), eventId)));
     const open = game.slots.filter((s) => s.receiverIdx === null);
     const candidates = open.filter((s) => !forbidden.has(s.nullifier));
-    const proveFor = async (slot: PublicSlot, payloadHash: bigint, mode: 0 | 1) =>
+    const proveFor = async (slot: PublicSlot, mode: 0 | 1) =>
       zk.prove('receiver', {
         sk: secret.sk,
         excluded_keys: excludedKeys,
         receiver_id: identity,
         event_id: game.eventId,
         sender_nullifier: slot.nullifier,
-        payload_hash: toHex(payloadHash),
+        payload_hash: toHex(NO_PAYLOAD_HASH),
         mode: toHex(BigInt(mode)),
         excluded_ids: excludedIds,
       });
@@ -378,19 +360,17 @@ export async function drawReceiver(
       // Every remaining slot is ours or an excluded partner's: prove that and restart the round.
       onStatus('Für dich ist kein erlaubtes Los mehr übrig – Runde wird neu gestartet …');
       const proofs = [];
-      for (const slot of open) proofs.push({ nullifier: slot.nullifier, proof: await proveFor(slot, DEADLOCK_PAYLOAD_HASH, 1) });
+      for (const slot of open) proofs.push({ nullifier: slot.nullifier, proof: await proveFor(slot, 1) });
       await api(base, `/api/games/${game.id}/deadlock`, { body: { round: game.round, receiverIdx: me.idx, proofs } });
       return { kind: 'restarted' };
     }
 
     const slot = pick(candidates);
-    onStatus('Verschlüssele deine Lieferadresse …');
-    const payload = await encryptFor(slot, details);
     onStatus('Erzeuge Zero-Knowledge-Beweis …');
-    const proof = await proveFor(slot, await sha256ToField(payload), 0);
+    const proof = await proveFor(slot, 0);
     try {
       await api(base, `/api/games/${game.id}/receivers`, {
-        body: { round: game.round, receiverIdx: me.idx, nullifier: slot.nullifier, payload, proof },
+        body: { round: game.round, receiverIdx: me.idx, nullifier: slot.nullifier, proof },
       });
       return { kind: 'drawn' };
     } catch (e) {
@@ -404,18 +384,14 @@ export async function drawReceiver(
 
 export interface Assignment {
   receiverName: string;
-  details: DeliveryDetails | null;
 }
 
-/** As a sender: find your slot and decrypt who you are gifting to. */
+/** As a sender: find your note (by your nullifier) and see who drew it – that is who you gift. */
 export async function myAssignment(zk: Zk, game: GameState, secret: LocalSecret): Promise<Assignment | null> {
   const own = await myNullifier(zk, secret, game);
   const slot = game.slots.find((s) => s.nullifier === own);
-  if (!slot || slot.receiverIdx === null || !slot.payload) return null;
-  const receiverName = game.participants.find((p) => p.idx === slot.receiverIdx)?.name ?? '?';
-  const keys = secret.rounds[String(game.round)];
-  if (!keys) return { receiverName, details: null };
-  return { receiverName, details: await decryptPayload(keys, slot.payload) };
+  if (!slot || slot.receiverIdx === null) return null;
+  return { receiverName: game.participants.find((p) => p.idx === slot.receiverIdx)?.name ?? '?' };
 }
 
 function randomPick<T>(xs: T[]): T {
@@ -425,12 +401,12 @@ function randomPick<T>(xs: T[]): T {
 }
 
 // ---------------------------------------------------------------------------
-// Hybrid encryption: RSA-OAEP-2048 (sender's randomness) wraps an AES-256-GCM key.
+// RSA-OAEP keys, used only to hand partner keys to excluded partners.
 // ---------------------------------------------------------------------------
 
 const RSA = { name: 'RSA-OAEP', hash: 'SHA-256' } as const;
 
-export async function generateRsaKeys(): Promise<RoundKeys> {
+export async function generateRsaKeys(): Promise<RsaKeys> {
   const pair = await crypto.subtle.generateKey(
     { ...RSA, modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) },
     true,
@@ -438,24 +414,4 @@ export async function generateRsaKeys(): Promise<RoundKeys> {
   );
   const spki = new Uint8Array(await crypto.subtle.exportKey('spki', pair.publicKey));
   return { privateKey: await crypto.subtle.exportKey('jwk', pair.privateKey), publicKey: bytesToBase64(spki) };
-}
-
-async function encryptFor(slot: PublicSlot, details: DeliveryDetails): Promise<string> {
-  const pub = await crypto.subtle.importKey('spki', base64ToBytes(slot.publicKey) as BufferSource, RSA, false, ['encrypt']);
-  const aes = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt']);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const plain = new TextEncoder().encode(JSON.stringify(details));
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aes, plain));
-  const rawKey = new Uint8Array(await crypto.subtle.exportKey('raw', aes));
-  const wrapped = new Uint8Array(await crypto.subtle.encrypt(RSA, pub, rawKey));
-  return JSON.stringify({ v: 1, k: bytesToBase64(wrapped), iv: bytesToBase64(iv), c: bytesToBase64(ct) });
-}
-
-async function decryptPayload(keys: RoundKeys, payload: string): Promise<DeliveryDetails> {
-  const { k, iv, c } = JSON.parse(payload) as { k: string; iv: string; c: string };
-  const priv = await crypto.subtle.importKey('jwk', keys.privateKey, RSA, false, ['decrypt']);
-  const rawKey = await crypto.subtle.decrypt(RSA, priv, base64ToBytes(k) as BufferSource);
-  const aes = await crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, ['decrypt']);
-  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: base64ToBytes(iv) as BufferSource }, aes, base64ToBytes(c) as BufferSource);
-  return JSON.parse(new TextDecoder().decode(plain)) as DeliveryDetails;
 }

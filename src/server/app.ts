@@ -15,12 +15,11 @@ import type {
   ShareRequest,
 } from '../shared/api.js';
 import {
-  DEADLOCK_PAYLOAD_HASH,
+  NO_PAYLOAD_HASH,
   MAX_EXCLUSIONS,
   MAX_PARTICIPANTS,
   MIN_PARTICIPANTS,
   assignmentExists,
-  base64ToBytes,
   buildTree,
   estimateSuccessRate,
   eventIdOf,
@@ -31,7 +30,6 @@ import {
   randomField,
   receiverPublicInputs,
   senderPublicInputs,
-  sha256ToField,
   toHex,
   treeRoot,
 } from '../shared/protocol.js';
@@ -167,9 +165,7 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
       slots: slots.map((s) => ({
         nullifier: s.nullifier,
         r: s.r,
-        publicKey: s.public_key,
         receiverIdx: s.receiver_idx,
-        payload: s.payload,
       })),
     };
   }
@@ -292,18 +288,10 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
     const round = int(b.round, 'round');
     const r = field(b.r, 'r');
     const nullifier = field(b.nullifier, 'nullifier');
-    const publicKey = str(b.publicKey, 'publicKey', 2000);
     const proof = str(b.proof, 'proof', 100_000);
     if (game.phase !== 'sending') fail(409, 'Gerade werden keine Lose angenommen', 'phase');
     if (round !== game.round) fail(409, 'Veraltete Runde', 'round');
 
-    let keyBytes: Uint8Array;
-    try {
-      keyBytes = base64ToBytes(publicKey);
-    } catch {
-      return fail(400, 'publicKey ungültig', 'invalid');
-    }
-    if (toHex(await sha256ToField(keyBytes)) !== r) fail(400, 'r passt nicht zum öffentlichen Schlüssel', 'invalid');
     if (db.slot(game.id, round, nullifier)) fail(409, 'Nullifier bereits verwendet (schon teilgenommen)', 'invalid');
     if (db.rTaken(game.id, round, r)) fail(409, 'Diese Zufallszahl wurde bereits verwendet', 'invalid');
 
@@ -319,7 +307,7 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
       const g = db.game(game.id)!;
       if (g.phase !== 'sending' || g.round !== round) fail(409, 'Veraltete Runde', 'round');
       if (db.slot(game.id, round, nullifier) || db.rTaken(game.id, round, r)) fail(409, 'Bereits verwendet', 'invalid');
-      db.insertSlot(game.id, round, nullifier, r, publicKey);
+      db.insertSlot(game.id, round, nullifier, r);
       if (db.slotCount(game.id, round) === db.participants(game.id).length) db.setPhase(game.id, 'receiving');
     });
     return { ok: true };
@@ -334,9 +322,9 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
     const round = int(b.round, 'round');
     const receiverIdx = int(b.receiverIdx, 'receiverIdx');
     const nullifier = field(b.nullifier, 'nullifier');
-    const payload = str(b.payload, 'payload', 20_000);
     const proof = str(b.proof, 'proof', 100_000);
-    if (game.phase !== 'receiving') fail(409, 'Gerade wird nicht gezogen', 'phase');
+    // Drawing only starts once every participant's note is in the hat (phase 'receiving').
+    if (game.phase !== 'receiving') fail(409, 'Gezogen wird erst, wenn alle Lose im Hut sind', 'phase');
     if (round !== game.round) fail(409, 'Veraltete Runde', 'round');
     const receiver = db.participants(game.id).find((p) => p.idx === receiverIdx) ?? fail(400, 'Unbekannter Teilnehmer');
     if (db.receiverHasSlot(game.id, round, receiverIdx)) fail(409, 'Du hast bereits gezogen', 'invalid');
@@ -351,7 +339,7 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
         receiverId: fromHex(receiver.identity!),
         eventId,
         senderNullifier: fromHex(nullifier),
-        payloadHash: await sha256ToField(payload),
+        payloadHash: NO_PAYLOAD_HASH,
         mode: 0,
         excludedIds: excludedIdentities(game.id, receiverIdx),
       }),
@@ -363,7 +351,7 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
       if (g.phase !== 'receiving' || g.round !== round) fail(409, 'Veraltete Runde', 'round');
       if (db.receiverHasSlot(game.id, round, receiverIdx)) fail(409, 'Du hast bereits gezogen', 'invalid');
       // Collision handling from the paper: if two receivers pick the same sender, one fails and retries.
-      if (!db.claimSlot(game.id, round, nullifier, receiverIdx, payload)) {
+      if (!db.claimSlot(game.id, round, nullifier, receiverIdx)) {
         fail(409, 'Dieses Los wurde gerade von jemand anderem gezogen', 'slot_taken');
       }
       if (db.openSlotCount(game.id, round) === 0) db.setPhase(game.id, 'done');
@@ -400,7 +388,7 @@ export async function buildApp({ db, staticDir, crsDir, logger = false }: AppOpt
           receiverId: fromHex(receiver.identity!),
           eventId,
           senderNullifier: fromHex(p.nullifier),
-          payloadHash: DEADLOCK_PAYLOAD_HASH,
+          payloadHash: NO_PAYLOAD_HASH,
           mode: 1,
           excludedIds,
         }),

@@ -220,5 +220,8 @@ export function estimateSuccessRate(n: number, pairs: ExclusionPair[], runs = 20
   return ok / runs;
 }
 
-/** Payload hash used for deadlock proofs, where no delivery address is sent. */
-export const DEADLOCK_PAYLOAD_HASH = 1n;
+/**
+ * Value of the receiver circuit's `payload_hash` input. The circuit can bind an encrypted payload
+ * (e.g. a delivery address) to the draw; this app hands over gifts in person, so it is fixed.
+ */
+export const NO_PAYLOAD_HASH = 1n;

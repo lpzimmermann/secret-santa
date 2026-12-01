@@ -115,22 +115,22 @@ export function Game({ gameId }: { gameId: string }) {
       setStatus('Lade Beweis-System …');
       const zk = await loadZk();
       const fresh = (await refresh()) ?? game!;
-      await submitSender(BASE, zk, fresh, secret!, setSecret, setStatus);
+      await submitSender(BASE, zk, fresh, secret!, setStatus);
       setInfo('Dein Los liegt anonym im Hut. 🎩');
     });
 
-  const draw = (details: { address: string; wishes: string }) =>
+  const draw = () =>
     run(async () => {
       setStatus('Lade Beweis-System …');
       const zk = await loadZk();
       const fresh = (await refresh()) ?? game!;
-      const res = await drawReceiver(BASE, zk, fresh, secret!, details, setStatus);
+      const res = await drawReceiver(BASE, zk, fresh, secret!, setStatus);
       if (res.kind === 'restarted') {
         setInfo(
           'Für dich war kein erlaubtes Los mehr übrig (nur dein eigenes oder das deines Partners). Die Runde wurde deshalb neu gestartet – alle werfen ihr Los noch einmal in den Hut. Das passiert beim Wichteln manchmal und verrät nichts über die neue Runde.',
         );
       } else {
-        setInfo('Gezogen! Dein Wichtel bekommt deine Adresse verschlüsselt.');
+        setInfo('Gezogen! 🎉');
       }
     });
 
@@ -175,13 +175,16 @@ export function Game({ gameId }: { gameId: string }) {
           {game.phase === 'sending' && derived && (
             <Card title="Schritt 2: Dein Los in den Hut werfen">
               {derived.sent ? (
-                <p>✅ Dein Los ist im Hut. Warte, bis alle ihr Los abgegeben haben.</p>
+                <p>
+                  ✅ Dein Los ist im Hut. Gezogen wird erst, wenn <b>alle</b> Lose drin sind – so hat jede Person beim Ziehen
+                  die volle Auswahl. Diese Seite aktualisiert sich selbst.
+                </p>
               ) : (
                 <>
                   <p>
-                    Dein Browser erzeugt ein RSA-Schlüsselpaar und reicht den öffentlichen Schlüssel als dein Los ein – mit
-                    einem Zero-Knowledge-Beweis, dass du teilnimmst, aber <b>ohne zu verraten, wer du bist</b>. Wer dein Los
-                    zieht, kann dir damit später die Adresse verschlüsselt schicken.
+                    Dein Los ist eine Zufallszahl. Dein Browser reicht sie mit einem Zero-Knowledge-Beweis ein, dass du
+                    teilnimmst und noch kein Los abgegeben hast – <b>ohne zu verraten, wer du bist</b>. Gezogen wird erst,
+                    wenn alle Lose im Hut sind.
                   </p>
                   <details className="hint">
                     <summary>Maximale Anonymität</summary>
@@ -199,7 +202,16 @@ export function Game({ gameId }: { gameId: string }) {
           )}
 
           {game.phase === 'receiving' && derived && !derived.drawn && (
-            <DrawForm busy={busy} onDraw={draw} />
+            <Card title="Schritt 3: Ein Los ziehen">
+              <p>
+                Alle Lose sind im Hut. Du ziehst zufällig ein Los – nie dein eigenes
+                {derived.partners.length > 0 && ' und nie das deines Partners'}. Der Zero-Knowledge-Beweis garantiert das,
+                ohne zu verraten, welches Los wem gehört.
+              </p>
+              <button className="btn" onClick={draw} disabled={busy}>
+                {busy && <Spinner />} Los ziehen
+              </button>
+            </Card>
           )}
 
           {(game.phase === 'receiving' || game.phase === 'done') && derived && (
@@ -251,50 +263,6 @@ function Participants({ game }: { game: GameState }) {
   );
 }
 
-function DrawForm({ busy, onDraw }: { busy: boolean; onDraw: (d: { address: string; wishes: string }) => void }) {
-  const [address, setAddress] = useState('');
-  const [wishes, setWishes] = useState('');
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    onDraw({ address: address.trim(), wishes: wishes.trim() });
-  };
-  return (
-    <Card title="Schritt 3: Ein Los ziehen">
-      <p>
-        Du ziehst zufällig ein fremdes Los. Der Zero-Knowledge-Beweis stellt sicher, dass es nicht dein eigenes ist – ohne
-        zu verraten, welches deins ist. Deine Angaben werden mit dem Schlüssel auf dem Los verschlüsselt: <b>nur dein
-        Wichtel</b> kann sie lesen.
-      </p>
-      <form onSubmit={submit} className="form">
-        <label>
-          Lieferadresse
-          <textarea
-            rows={3}
-            value={address}
-            onChange={(e) => setAddress(e.target.value)}
-            placeholder={'Max Mustermann\nMusterstraße 1\n12345 Musterstadt'}
-            maxLength={500}
-            required
-          />
-        </label>
-        <label>
-          Wünsche / Hinweise <small>(optional)</small>
-          <textarea
-            rows={2}
-            value={wishes}
-            onChange={(e) => setWishes(e.target.value)}
-            placeholder="Ich mag Tee, Bücher und Socken …"
-            maxLength={1000}
-          />
-        </label>
-        <button className="btn" disabled={busy || !address.trim()}>
-          {busy && <Spinner />} Los ziehen
-        </button>
-      </form>
-    </Card>
-  );
-}
-
 function AssignmentCard({ game, assignment }: { game: GameState; assignment: Assignment | null }) {
   if (!assignment) {
     return (
@@ -308,23 +276,7 @@ function AssignmentCard({ game, assignment }: { game: GameState; assignment: Ass
   return (
     <Card title="🎁 Dein Wichtelkind" className="highlight">
       <p className="big">{assignment.receiverName}</p>
-      {assignment.details ? (
-        <>
-          <h3>Lieferadresse</h3>
-          <pre className="addr">{assignment.details.address}</pre>
-          {assignment.details.wishes && (
-            <>
-              <h3>Wünsche</h3>
-              <p className="pre">{assignment.details.wishes}</p>
-            </>
-          )}
-        </>
-      ) : (
-        <Alert>
-          Der Schlüssel zum Entschlüsseln der Adresse fehlt auf diesem Gerät. Stelle den Wiederherstellungscode des Geräts
-          wieder her, mit dem du dein Los eingeworfen hast.
-        </Alert>
-      )}
+      <p className="muted">Du beschenkst diese Person. Pssst – nicht verraten!{game.note && ` ${game.note}`}</p>
     </Card>
   );
 }
@@ -338,9 +290,8 @@ function Backup({ secret }: { secret: LocalSecret }) {
       {show && (
         <>
           <p className="small">
-            Dieser Code enthält dein Geheimnis und deinen privaten Schlüssel. Wer ihn hat, kann in deinem Namen handeln und
-            deine Zuordnung sehen – gib ihn niemandem. Nach dem Einwerfen deines Loses ändert er sich (neuer Schlüssel),
-            sichere ihn dann ggf. erneut.
+            Dieser Code enthält dein Geheimnis. Wer ihn hat, kann in deinem Namen handeln und deine Zuordnung sehen – gib
+            ihn niemandem.
           </p>
           <textarea readOnly rows={4} value={code} className="mono" onFocus={(e) => e.target.select()} />
           <CopyButton text={code} />
