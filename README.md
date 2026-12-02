@@ -25,6 +25,22 @@ docker build -t zk-wichteln .
 docker run -p 3000:3000 -v zk-wichteln-data:/data zk-wichteln
 ```
 
+### Railway
+
+`railway.json` ist bereits im Repo (Build über das Dockerfile, Healthcheck auf `/api/health`). Einmalig im
+Railway-Dashboard:
+
+1. **New Project → Deploy from GitHub repo** und dieses Repo/den Branch wählen.
+2. Im Service **Volume hinzufügen** (Rechtsklick auf den Service oder `⌘K → Volume`), Mount-Pfad **`/data`**.
+   Ohne Volume ist die Datenbank nach jedem Neustart/Deploy leer.
+3. Unter **Variables** `RAILWAY_RUN_UID=0` setzen. Railway hängt Volumes als root ein, der Container läuft aber als
+   Benutzer `node` und könnte sonst nicht in `/data` schreiben.
+4. Unter **Settings → Networking → Generate Domain** eine öffentliche `*.up.railway.app`-Adresse erzeugen (HTTPS
+   inklusive). `PORT` setzt Railway selbst, die App liest es.
+
+Danach deployt jeder Push auf den gewählten Branch automatisch neu; die Runden bleiben im Volume erhalten.
+Nur **eine** Instanz betreiben (SQLite-Datei, kein Multi-Replica).
+
 Die App muss hinter **HTTPS** laufen (WebCrypto ist nur in sicheren Kontexten verfügbar; `localhost` geht auch ohne).
 
 ### Konfiguration
