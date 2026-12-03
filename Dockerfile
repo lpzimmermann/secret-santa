@@ -10,11 +10,10 @@ FROM node:22-slim
 WORKDIR /app
 ENV NODE_ENV=production \
     PORT=3000 \
-    DB_PATH=/data/secret-santa.db
+    DB_PATH=/data/wichteln.db
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-COPY --from=build /app/crs ./crs
 RUN mkdir -p /data && chown node:node /data
 USER node
 EXPOSE 3000

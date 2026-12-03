@@ -1,8 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import type { GameState } from '../shared/api';
-import { api } from '../shared/client';
-
-export const BASE = '';
+import { useState, type ReactNode } from 'react';
 
 export const navigate = (path: string) => {
   location.hash = path;
@@ -11,40 +7,39 @@ export const navigate = (path: string) => {
 
 export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** Polls the public game state. */
-export function useGame(gameId: string, intervalMs = 4000) {
-  const [game, setGame] = useState<GameState | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const alive = useRef(true);
-
-  const refresh = useCallback(async () => {
-    try {
-      const g = await api<GameState>(BASE, `/api/games/${encodeURIComponent(gameId)}`);
-      if (alive.current) {
-        setGame(g);
-        setError(null);
-      }
-      return g;
-    } catch (e) {
-      if (alive.current) setError(errorText(e));
-      return null;
-    }
-  }, [gameId]);
-
-  useEffect(() => {
-    alive.current = true;
-    refresh();
-    const t = setInterval(() => {
-      if (document.visibilityState === 'visible') refresh();
-    }, intervalMs);
-    return () => {
-      alive.current = false;
-      clearInterval(t);
-    };
-  }, [refresh, intervalMs]);
-
-  return { game, error, refresh };
+export function personUrl(gameId: string, token: string) {
+  return `${location.origin}${location.pathname}#/g/${encodeURIComponent(gameId)}/p/${encodeURIComponent(token)}`;
 }
+
+export function adminUrl(gameId: string, token: string) {
+  return `${location.origin}${location.pathname}#/g/${encodeURIComponent(gameId)}/admin/${encodeURIComponent(token)}`;
+}
+
+/** Games this browser created (so the organiser finds the admin page again). */
+export interface KnownGame {
+  id: string;
+  name: string;
+  adminToken: string;
+}
+
+const KEY = 'wichteln:games';
+
+export const known = {
+  list(): KnownGame[] {
+    try {
+      return JSON.parse(localStorage.getItem(KEY) ?? '[]') as KnownGame[];
+    } catch {
+      return [];
+    }
+  },
+  add(g: KnownGame) {
+    try {
+      localStorage.setItem(KEY, JSON.stringify([g, ...known.list().filter((x) => x.id !== g.id)].slice(0, 20)));
+    } catch {
+      /* storage unavailable */
+    }
+  },
+};
 
 export function CopyButton({ text, label = 'Kopieren' }: { text: string; label?: string }) {
   const [done, setDone] = useState(false);
@@ -86,34 +81,4 @@ export function Card({ title, children, className = '' }: { title?: ReactNode; c
 
 export function Spinner() {
   return <span className="spinner" aria-hidden />;
-}
-
-const STEPS = [
-  { phase: 'registration', label: 'Anmeldung' },
-  { phase: 'sending', label: 'Lose in den Hut' },
-  { phase: 'receiving', label: 'Ziehen' },
-  { phase: 'done', label: 'Fertig' },
-] as const;
-
-export function Stepper({ phase }: { phase: GameState['phase'] }) {
-  // 'done' is a final state: show every step as completed.
-  const current = phase === 'done' ? STEPS.length : STEPS.findIndex((s) => s.phase === phase);
-  return (
-    <ol className="stepper">
-      {STEPS.map((s, i) => (
-        <li key={s.phase} className={i < current ? 'past' : i === current ? 'now' : ''}>
-          <span className="dot">{i < current ? '✓' : i + 1}</span>
-          <span className="lbl">{s.label}</span>
-        </li>
-      ))}
-    </ol>
-  );
-}
-
-export function inviteUrl(gameId: string, token: string) {
-  return `${location.origin}${location.pathname}#/g/${encodeURIComponent(gameId)}/join/${encodeURIComponent(token)}`;
-}
-
-export function gameUrl(gameId: string) {
-  return `${location.origin}${location.pathname}#/g/${encodeURIComponent(gameId)}`;
 }

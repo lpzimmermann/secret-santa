@@ -1,15 +1,7 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import type { CreateGameResponse } from '../../shared/api';
-import {
-  MAX_PARTICIPANTS,
-  MIN_PARTICIPANTS,
-  assignmentExists,
-  estimateSuccessRate,
-  type ExclusionPair,
-} from '../../shared/protocol';
-import { api } from '../../shared/client';
-import { store } from '../storage';
-import { Alert, BASE, Card, errorText, navigate, Spinner } from '../ui';
+import { api, type CreateGameResponse } from '../../shared/api';
+import { MAX_PARTICIPANTS, MIN_PARTICIPANTS, assignmentExists, parseGroups, type ExclusionPair } from '../../shared/draw';
+import { Alert, Card, errorText, known, navigate, Spinner } from '../ui';
 
 export function Home() {
   const [name, setName] = useState('Wichteln ' + new Date().getFullYear());
@@ -19,30 +11,25 @@ export function Home() {
   const [exclusionText, setExclusionText] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const known = store.games();
+  const games = known.list();
 
   const names = people
     .split(/\n|,/)
     .map((s) => s.trim())
     .filter(Boolean);
-
-  // One group per line, e.g. "Anna, Ben" or "Anna & Ben": nobody in a group draws another.
-  const groups = exclusionText
-    .split('\n')
-    .map((line) => line.split(/,|&|\+|\bund\b/i).map((s) => s.trim()).filter(Boolean))
-    .filter((g) => g.length > 0);
   const lower = names.map((n) => n.toLowerCase());
+  const duplicates = [...new Set(lower.filter((n, i) => lower.indexOf(n) !== i))];
+  const groups = parseGroups(exclusionText);
   const unknown = groups.flat().filter((n) => !lower.includes(n.toLowerCase()));
   const tooSmall = groups.some((g) => g.length < 2);
-  const check = useMemo(() => {
-    if (names.length < MIN_PARTICIPANTS || unknown.length || tooSmall) return null;
+  const feasible = useMemo(() => {
+    if (names.length < MIN_PARTICIPANTS || unknown.length || tooSmall || duplicates.length) return null;
     const pairs: ExclusionPair[] = [];
     for (const g of groups) {
       const idx = g.map((n) => lower.indexOf(n.toLowerCase()));
       for (const a of idx) for (const b of idx) if (a < b) pairs.push([a, b]);
     }
-    if (!assignmentExists(names.length, pairs)) return { feasible: false, rate: 0 };
-    return { feasible: true, rate: pairs.length ? estimateSuccessRate(names.length, pairs, 1000) : 1 };
+    return assignmentExists(names.length, pairs);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [people, exclusionText]);
 
@@ -51,9 +38,10 @@ export function Home() {
     setBusy(true);
     setError(null);
     try {
-      const res = await api<CreateGameResponse>(BASE, '/api/games', { body: { name, participants: names, budget, note, exclusions: groups } });
-      store.saveAdminToken(res.id, res.adminToken);
-      store.remember({ id: res.id, name, role: 'admin' });
+      const res = await api<CreateGameResponse>('/api/games', {
+        body: { name, participants: names, budget, note, exclusions: groups },
+      });
+      known.add({ id: res.id, name, adminToken: res.adminToken });
       navigate(`/g/${res.id}/admin/${res.adminToken}`);
     } catch (err) {
       setError(errorText(err));
@@ -65,16 +53,15 @@ export function Home() {
   return (
     <>
       <section className="hero">
-        <h1>Wichteln, bei dem wirklich niemand schummeln kann.</h1>
+        <h1>Wichteln in einer Minute.</h1>
         <p>
-          Jede Person wirft anonym ein Los in den Hut. Sind alle Lose drin, zieht jede Person ein fremdes heraus.
-          Zero-Knowledge-Beweise garantieren, dass niemand sich selbst (oder den eigenen Partner) zieht oder doppelt
-          mitmacht – ohne dass der Server oder irgendwer sonst erfährt, wer wen beschenkt.
+          Namen eintragen, Paare ausschließen, fertig. Jede Person bekommt einen eigenen Link und sieht darüber, wen sie
+          beschenkt. Niemand zieht sich selbst oder den eigenen Partner.
         </p>
       </section>
 
       <div className="grid2">
-        <Card title="Neue Runde anlegen">
+        <Card title="Neue Runde">
           <form onSubmit={submit} className="form">
             <label>
               Name der Runde
@@ -82,37 +69,18 @@ export function Home() {
             </label>
             <label>
               Teilnehmende <small>(eine Person pro Zeile, inkl. dir selbst)</small>
-              <textarea
-                value={people}
-                onChange={(e) => setPeople(e.target.value)}
-                rows={6}
-                placeholder={'Anna\nBen\nClara'}
-                required
-              />
+              <textarea value={people} onChange={(e) => setPeople(e.target.value)} rows={6} placeholder={'Anna\nBen\nClara'} required />
               <small className="muted">
-                {names.length} Person{names.length === 1 ? '' : 'en'} · {MIN_PARTICIPANTS}–{MAX_PARTICIPANTS} möglich
+                {names.length} Person{names.length === 1 ? '' : 'en'} · mindestens {MIN_PARTICIPANTS}, höchstens {MAX_PARTICIPANTS}
               </small>
+              {duplicates.length > 0 && <small className="warn">Doppelt: {duplicates.join(', ')}</small>}
             </label>
             <label>
               Wer soll sich nicht gegenseitig ziehen? <small>(optional, z. B. Paare – eine Gruppe pro Zeile)</small>
-              <textarea
-                value={exclusionText}
-                onChange={(e) => setExclusionText(e.target.value)}
-                rows={2}
-                placeholder={'Anna, Ben\nClara & David'}
-              />
+              <textarea value={exclusionText} onChange={(e) => setExclusionText(e.target.value)} rows={2} placeholder={'Anna & Ben\nClara & David'} />
               {unknown.length > 0 && <small className="warn">Nicht in der Liste: {unknown.join(', ')}</small>}
               {tooSmall && <small className="warn">Jede Zeile braucht mindestens zwei Namen.</small>}
-              {check && !check.feasible && (
-                <small className="warn">Mit diesen Ausschlüssen gibt es keine gültige Verteilung.</small>
-              )}
-              {check?.feasible && groups.length > 0 && (
-                <small className="muted">
-                  Partner tauschen automatisch einen Schlüssel aus und können dadurch sehen, wen der andere beschenkt.
-                  {check.rate < 0.6 &&
-                    ` Achtung: Nur ca. ${Math.round(check.rate * 100)} % der Runden gehen ohne Neustart auf.`}
-                </small>
-              )}
+              {feasible === false && <small className="warn">Mit diesen Ausschlüssen geht die Auslosung nicht auf.</small>}
             </label>
             <div className="row2">
               <label>
@@ -127,9 +95,9 @@ export function Home() {
             {error && <Alert>{error}</Alert>}
             <button
               className="btn"
-              disabled={busy || names.length < MIN_PARTICIPANTS || unknown.length > 0 || tooSmall || check?.feasible === false}
+              disabled={busy || names.length < MIN_PARTICIPANTS || duplicates.length > 0 || unknown.length > 0 || tooSmall || feasible === false}
             >
-              {busy && <Spinner />} Runde erstellen
+              {busy && <Spinner />} Auslosen &amp; Links erzeugen
             </button>
           </form>
         </Card>
@@ -137,37 +105,29 @@ export function Home() {
         <Card title="So funktioniert's">
           <ol className="how">
             <li>
-              <b>Anmeldung.</b> Du verschickst persönliche Einladungslinks. Beim Beitreten erzeugt jedes Gerät ein Geheimnis
-              und veröffentlicht nur dessen Hash.
+              <b>Auslosen.</b> Beim Erstellen lost der Server sofort aus – zufällig, niemand zieht sich selbst oder den
+              Partner.
             </li>
             <li>
-              <b>Lose in den Hut.</b> Jede Person wirft anonym ein Los ein – mit einem Beweis „ich bin dabei und habe noch
-              kein Los abgegeben“, ohne zu verraten, wer sie ist.
+              <b>Links verschicken.</b> Jede Person bekommt ihren eigenen Link, z. B. per Messenger.
             </li>
             <li>
-              <b>Ziehen.</b> Erst wenn alle Lose im Hut sind, zieht jede Person eines und beweist dabei, dass es nicht das
-              eigene (oder das des Partners) ist.
-            </li>
-            <li>
-              <b>Schenken.</b> Du siehst, wer dein Los gezogen hat – diese Person beschenkst du.
+              <b>Nachschauen.</b> Link öffnen, auf „Aufdecken“ tippen – fertig.
             </li>
           </ol>
+          <p className="muted small">
+            Einfache Variante: Der Server kennt die Zuordnung. Als Organisation siehst du sie aber nicht, damit es auch für
+            dich eine Überraschung bleibt.
+          </p>
         </Card>
       </div>
 
-      {known.length > 0 && (
+      {games.length > 0 && (
         <Card title="Deine Runden auf diesem Gerät">
           <ul className="list">
-            {known.map((g) => (
-              <li key={g.id + g.role}>
-                <a
-                  href={
-                    g.role === 'admin' && store.adminToken(g.id) ? `#/g/${g.id}/admin/${store.adminToken(g.id)}` : `#/g/${g.id}`
-                  }
-                >
-                  {g.name}
-                </a>{' '}
-                <span className="tag">{g.role === 'admin' ? 'Organisation' : 'Teilnahme'}</span>
+            {games.map((g) => (
+              <li key={g.id}>
+                <a href={`#/g/${g.id}/admin/${g.adminToken}`}>{g.name}</a>
               </li>
             ))}
           </ul>
