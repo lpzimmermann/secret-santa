@@ -115,6 +115,38 @@ export function Admin({ gameId, token }: { gameId: string; token: string }) {
   );
 }
 
+/** Start button for the organiser, usable from any page in this browser that holds the admin token. */
+export function StartButton({ game, token, onStarted }: { game: GameState; token: string; onStarted: () => unknown }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const joined = game.participants.filter((p) => p.identity).length;
+  const all = game.participants.length;
+  return (
+    <>
+      {err && <Alert>{err}</Alert>}
+      <button
+        className="btn"
+        disabled={busy || joined < all}
+        onClick={async () => {
+          setBusy(true);
+          setErr(null);
+          try {
+            await api<GameState>(BASE, `/api/games/${game.id}/start`, { method: 'POST', body: {}, admin: token });
+            await onStarted();
+          } catch (e) {
+            setErr(errorText(e));
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        {busy && <Spinner />} Anmeldung schließen &amp; starten
+      </button>
+      {joined < all && <p className="muted small">Starten geht, sobald alle beigetreten sind ({joined}/{all}).</p>}
+    </>
+  );
+}
+
 export function Exclusions({ game }: { game: GameState }) {
   if (!game.exclusions.length) return null;
   const name = (i: number) => game.participants.find((p) => p.idx === i)?.name ?? '?';

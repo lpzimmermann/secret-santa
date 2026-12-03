@@ -17,7 +17,7 @@ import {
 import { excludedFor } from '../../shared/protocol';
 import { store } from '../storage';
 import { Alert, BASE, Card, CopyButton, errorText, Spinner, Stepper, useGame } from '../ui';
-import { Progress } from './Admin';
+import { Progress, StartButton } from './Admin';
 
 interface Derived {
   /** I already put my note into the hat this round. */
@@ -31,6 +31,7 @@ interface Derived {
 
 function useDerived(game: GameState | null, secret: LocalSecret | null) {
   const [d, setD] = useState<Derived | null>(null);
+  const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     if (!game || !secret) {
       setD(null);
@@ -41,12 +42,16 @@ function useDerived(game: GameState | null, secret: LocalSecret | null) {
       const zk = await loadZk();
       const partners = await excludedPartners(zk, game, secret);
       if (game.phase === 'registration') {
-        if (!stop) setD({ sent: false, drawn: false, assignment: null, partners });
+        if (!stop) {
+          setError(null);
+          setD({ sent: false, drawn: false, assignment: null, partners });
+        }
         return;
       }
       const own = await myNullifier(zk, secret, game);
       const assignment = await myAssignment(zk, game, secret);
       if (!stop) {
+        setError(null);
         setD({
           sent: game.slots.some((s) => s.nullifier === own),
           drawn: game.participants.find((p) => p.idx === secret.idx)?.hasSanta ?? false,
@@ -54,18 +59,21 @@ function useDerived(game: GameState | null, secret: LocalSecret | null) {
           partners,
         });
       }
-    })().catch(() => {});
+    })().catch((e) => {
+      if (!stop) setError(errorText(e));
+    });
     return () => {
       stop = true;
     };
   }, [game, secret]);
-  return d;
+  return { derived: d, derivedError: error };
 }
 
 export function Game({ gameId }: { gameId: string }) {
   const { game, error, refresh } = useGame(gameId);
   const [secret, setSecretState] = useState<LocalSecret | null>(() => store.secret(gameId));
-  const derived = useDerived(game, secret);
+  const { derived, derivedError } = useDerived(game, secret);
+  const adminToken = store.adminToken(gameId);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [err, setErr] = useState<string | null>(null);
@@ -158,6 +166,17 @@ export function Game({ gameId }: { gameId: string }) {
           </p>
           {derived && derived.partners.length > 0 && <PartnerStatus partners={derived.partners} />}
           {err && <Alert>{err}</Alert>}
+          {derivedError && !derived && (
+            <Alert>
+              Dein Stand konnte nicht berechnet werden: {derivedError}. Lade die Seite neu; wenn es bleibt, öffne sie in einem
+              aktuellen Chrome, Firefox oder Safari.
+            </Alert>
+          )}
+          {!derived && !derivedError && game.phase !== 'registration' && (
+            <p className="muted">
+              <Spinner /> Lade Beweis-System …
+            </p>
+          )}
           {info && <Alert kind="success">{info}</Alert>}
           {busy && (
             <Alert kind="info">
@@ -167,8 +186,25 @@ export function Game({ gameId }: { gameId: string }) {
 
           {game.phase === 'registration' && (
             <Card title="Warten auf die anderen">
-              <p>Sobald alle beigetreten sind, startet die Organisation das Spiel. Diese Seite aktualisiert sich selbst.</p>
+              {game.participants.every((p) => p.identity) ? (
+                <p>
+                  <b>Alle sind beigetreten.</b>{' '}
+                  {adminToken
+                    ? 'Du organisierst diese Runde – starte jetzt das Spiel, damit alle ihr Los einwerfen können.'
+                    : 'Jetzt muss die Organisation das Spiel starten. Diese Seite aktualisiert sich selbst.'}
+                </p>
+              ) : (
+                <p>Sobald alle beigetreten sind, startet die Organisation das Spiel. Diese Seite aktualisiert sich selbst.</p>
+              )}
               <Participants game={game} />
+              {adminToken && (
+                <div className="row-actions">
+                  <StartButton game={game} token={adminToken} onStarted={refresh} />
+                  <a className="btn ghost" href={`#/g/${gameId}/admin/${adminToken}`}>
+                    Zur Organisationsansicht
+                  </a>
+                </div>
+              )}
             </Card>
           )}
 

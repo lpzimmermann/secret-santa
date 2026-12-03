@@ -25,7 +25,9 @@ export function Join({ gameId, invite }: { gameId: string; invite: string }) {
         /* retried automatically on the game page */
       }
       store.remember({ id: gameId, name: game?.name ?? 'Wichteln', role: 'player' });
-      navigate(`/g/${gameId}`);
+      // The organiser joined via "Das bin ich": go back to the admin view, which has the start button.
+      const adminToken = store.adminToken(gameId);
+      navigate(adminToken ? `/g/${gameId}/admin/${adminToken}` : `/g/${gameId}`);
     } catch (e) {
       setErr(errorText(e));
     } finally {
